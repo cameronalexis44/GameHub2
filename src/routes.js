@@ -21,7 +21,7 @@ const router = Router();
 const wrap = (fn) => (req, res, next) => fn(req, res).catch(next);
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 100000,
+  limit: 15,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many account attempts. Please wait a while and try again.' },
