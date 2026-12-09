@@ -1,8 +1,15 @@
 import { Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { PLATFORMS, platformIds } from './platforms.js';
-import { loadUserData, saveUserData } from './services/store.js';
 import {
+  clearAuthFailures,
+  getAuthFailureState,
+  loadUserData,
+  recordAuthFailure,
+  saveUserData,
+} from './services/store.js';
+import {
+  authFailureKey,
   clearSessionCookie,
   createLoginSession,
   destroyRequestSession,
@@ -19,12 +26,16 @@ import { httpError, clamp } from './util.js';
 
 const router = Router();
 const wrap = (fn) => (req, res, next) => fn(req, res).catch(next);
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 15,
+const AUTH_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+const ACCOUNT_LOGIN_FAILURE_LIMIT = 5;
+const IP_LOGIN_FAILURE_LIMIT = 75;
+const registrationIpLimiter = rateLimit({
+  windowMs: AUTH_FAILURE_WINDOW_MS,
+  limit: IP_LOGIN_FAILURE_LIMIT,
+  skipSuccessfulRequests: true,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many account attempts. Please wait a while and try again.' },
+  message: { error: 'Too many registration attempts from this network. Please wait and try again.' },
 });
 const catalogLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -50,6 +61,18 @@ async function recommendForUser(data, excludedIds = [], count = 6) {
   return recommend(data.library, candidates, count);
 }
 
+function retryAfterSeconds(state, limit, now = Date.now()) {
+  if (!state || state.attempts < limit) return 0;
+  return Math.max(0, Math.ceil((state.windowStartedAt + AUTH_FAILURE_WINDOW_MS - now) / 1000));
+}
+
+function sendRateLimit(res, message, retryAfter) {
+  if (!retryAfter) return false;
+  res.set('Retry-After', String(retryAfter));
+  res.status(429).json({ error: message });
+  return true;
+}
+
 router.use((req, res, next) => {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
   const origin = req.get('origin');
@@ -68,18 +91,70 @@ router.get('/auth/me', wrap(async (req, res) => {
   res.json({ user: await getRequestUser(req, res) });
 }));
 
-router.post('/auth/register', authLimiter, wrap(async (req, res) => {
+router.post('/auth/register', registrationIpLimiter, wrap(async (req, res) => {
   const user = await registerAccount(req.body?.email, req.body?.password);
   const token = await createLoginSession(user.id);
   setSessionCookie(res, token);
   res.status(201).json({ user });
 }));
 
-router.post('/auth/login', authLimiter, wrap(async (req, res) => {
-  const user = await loginAccount(req.body?.email, req.body?.password);
-  const token = await createLoginSession(user.id);
-  setSessionCookie(res, token);
-  res.json({ user });
+router.post('/auth/login', wrap(async (req, res) => {
+  const ipKey = authFailureKey('ip', req.ip || req.socket.remoteAddress);
+  const ipState = await getAuthFailureState(ipKey);
+  if (sendRateLimit(
+    res,
+    'Too many failed sign-in attempts from this network. Please wait and try again.',
+    retryAfterSeconds(ipState, IP_LOGIN_FAILURE_LIMIT),
+  )) return;
+
+  let accountKey;
+  try {
+    accountKey = authFailureKey('account', req.body?.email);
+  } catch (err) {
+    if (err.status === 400) {
+      const state = await recordAuthFailure(ipKey, Date.now(), AUTH_FAILURE_WINDOW_MS);
+      if (sendRateLimit(
+        res,
+        'Too many failed sign-in attempts from this network. Please wait and try again.',
+        retryAfterSeconds(state, IP_LOGIN_FAILURE_LIMIT),
+      )) return;
+    }
+    throw err;
+  }
+
+  const accountState = await getAuthFailureState(accountKey);
+  if (sendRateLimit(
+    res,
+    'Too many failed sign-in attempts for this email. Please wait and try again.',
+    retryAfterSeconds(accountState, ACCOUNT_LOGIN_FAILURE_LIMIT),
+  )) return;
+
+  try {
+    const user = await loginAccount(req.body?.email, req.body?.password);
+    await clearAuthFailures(accountKey);
+    const token = await createLoginSession(user.id);
+    setSessionCookie(res, token);
+    res.json({ user });
+  } catch (err) {
+    if (err.status === 400 || err.status === 401) {
+      const now = Date.now();
+      const [accountFailures, ipFailures] = await Promise.all([
+        recordAuthFailure(accountKey, now, AUTH_FAILURE_WINDOW_MS),
+        recordAuthFailure(ipKey, now, AUTH_FAILURE_WINDOW_MS),
+      ]);
+      if (sendRateLimit(
+        res,
+        'Too many failed sign-in attempts for this email. Please wait and try again.',
+        retryAfterSeconds(accountFailures, ACCOUNT_LOGIN_FAILURE_LIMIT, now),
+      )) return;
+      if (sendRateLimit(
+        res,
+        'Too many failed sign-in attempts from this network. Please wait and try again.',
+        retryAfterSeconds(ipFailures, IP_LOGIN_FAILURE_LIMIT, now),
+      )) return;
+    }
+    throw err;
+  }
 }));
 
 router.post('/auth/logout', wrap(async (req, res) => {

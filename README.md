@@ -44,6 +44,8 @@ Deploy this as a Node.js web service with a managed PostgreSQL database; static-
 
 When `DATABASE_URL` is set, each account's devices and library are stored separately in PostgreSQL. Without it, local development uses the single-instance JSON file. A production deployment must use PostgreSQL; the server will refuse to start in production without `DATABASE_URL`.
 
+Login failures are throttled per email and per source IP. A successful login clears that email's failure count; a separate, higher IP cap still applies across a shared network.
+
 Ollama running in a developer's Codespace is not available to a deployed service. For hosted AI recommendations, configure an Anthropic API key or connect `OLLAMA_BASE_URL` to a separately hosted Ollama service. Without either provider, recommendations use the built-in ranking.
 
 Accounts currently do not have email verification or password recovery. Add an email delivery provider and recovery flow before relying on accounts for valuable data.

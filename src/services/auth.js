@@ -1,6 +1,19 @@
-import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+  randomUUID,
+  scrypt as scryptCallback,
+  timingSafeEqual,
+} from 'node:crypto';
 import { promisify } from 'node:util';
-import { createSession, createUser, deleteSession, findSessionUser, findUserByEmail } from './store.js';
+import {
+  createSession,
+  createUser,
+  deleteSession,
+  findSessionUser,
+  findUserByEmail,
+} from './store.js';
 import { httpError } from '../util.js';
 
 const scrypt = promisify(scryptCallback);
@@ -33,6 +46,12 @@ function normalizeEmail(value) {
     throw httpError(400, 'Enter a valid email address.');
   }
   return email;
+}
+
+export function authFailureKey(scope, identifier) {
+  const value = scope === 'account' ? normalizeEmail(identifier) : String(identifier || 'unknown');
+  const secret = process.env.DATABASE_URL || 'gamehub-local-auth-failure-key';
+  return createHmac('sha256', secret).update(`${scope}:${value}`).digest('hex');
 }
 
 function validatePassword(password) {

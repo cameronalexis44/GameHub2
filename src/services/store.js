@@ -3,8 +3,9 @@ import path from 'node:path';
 import { Pool } from 'pg';
 
 const file = () => process.env.DATA_FILE || path.join(process.cwd(), 'data', 'db.json');
+const AUTH_FAILURE_WINDOW_MS = 15 * 60 * 1000;
 const emptyData = () => ({ devices: [], library: [], wishlist: [], rejected: [] });
-const emptyStore = () => ({ users: [], sessions: [], accounts: {} });
+const emptyStore = () => ({ users: [], sessions: [], accounts: {}, authFailures: {} });
 
 function normalizeUserData(data = {}) {
   return {
@@ -40,6 +41,7 @@ function parseLocalStore(text) {
     users: parsed.users || [],
     sessions: parsed.sessions || [],
     accounts: parsed.accounts || {},
+    authFailures: parsed.authFailures || {},
     legacyData: parsed.legacyData || legacyData,
   };
   delete db.devices;
@@ -99,6 +101,13 @@ export async function initializeStore() {
       expires_at BIGINT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS gamehub_sessions_expiry_idx ON gamehub_sessions (expires_at);
+    CREATE TABLE IF NOT EXISTS gamehub_auth_failures (
+      key_hash TEXT PRIMARY KEY,
+      attempts INTEGER NOT NULL CHECK (attempts > 0),
+      window_started_at BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS gamehub_auth_failures_window_idx
+      ON gamehub_auth_failures (window_started_at);
     CREATE TABLE IF NOT EXISTS gamehub_user_data (
       user_id TEXT PRIMARY KEY REFERENCES gamehub_users(id) ON DELETE CASCADE,
       devices JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -113,6 +122,9 @@ export async function initializeStore() {
       ADD COLUMN IF NOT EXISTS rejected JSONB NOT NULL DEFAULT '[]'::jsonb
   `);
   await db.query('DELETE FROM gamehub_sessions WHERE expires_at <= $1', [Date.now()]);
+  await db.query('DELETE FROM gamehub_auth_failures WHERE window_started_at <= $1', [
+    Date.now() - AUTH_FAILURE_WINDOW_MS,
+  ]);
 }
 
 export async function findUserByEmail(email) {
@@ -199,6 +211,71 @@ export async function deleteSession(tokenHash) {
   }
   await localMutation((store) => {
     store.sessions = store.sessions.filter((session) => session.tokenHash !== tokenHash);
+  });
+}
+
+export async function getAuthFailureState(keyHash) {
+  const db = getPool();
+  if (db) {
+    const result = await db.query(
+      'SELECT attempts, window_started_at FROM gamehub_auth_failures WHERE key_hash = $1',
+      [keyHash],
+    );
+    const row = result.rows[0];
+    return row
+      ? { attempts: Number(row.attempts), windowStartedAt: Number(row.window_started_at) }
+      : null;
+  }
+  return localRead((store) => store.authFailures[keyHash] || null);
+}
+
+export async function recordAuthFailure(keyHash, now, windowMs) {
+  const db = getPool();
+  if (db) {
+    const result = await db.query(`
+      INSERT INTO gamehub_auth_failures (key_hash, attempts, window_started_at)
+      VALUES ($1, 1, $2)
+      ON CONFLICT (key_hash) DO UPDATE SET
+        attempts = CASE
+          WHEN gamehub_auth_failures.window_started_at <= EXCLUDED.window_started_at - $3::bigint
+            THEN 1
+          ELSE gamehub_auth_failures.attempts + 1
+        END,
+        window_started_at = CASE
+          WHEN gamehub_auth_failures.window_started_at <= EXCLUDED.window_started_at - $3::bigint
+            THEN EXCLUDED.window_started_at
+          ELSE gamehub_auth_failures.window_started_at
+        END
+      RETURNING attempts, window_started_at
+    `, [keyHash, now, windowMs]);
+    return {
+      attempts: Number(result.rows[0].attempts),
+      windowStartedAt: Number(result.rows[0].window_started_at),
+    };
+  }
+  return localMutation((store) => {
+    for (const [key, state] of Object.entries(store.authFailures)) {
+      if (state.windowStartedAt <= now - windowMs) delete store.authFailures[key];
+    }
+    const previous = store.authFailures[keyHash];
+    const expired = !previous || previous.windowStartedAt <= now - windowMs;
+    const state = {
+      attempts: expired ? 1 : previous.attempts + 1,
+      windowStartedAt: expired ? now : previous.windowStartedAt,
+    };
+    store.authFailures[keyHash] = state;
+    return state;
+  });
+}
+
+export async function clearAuthFailures(keyHash) {
+  const db = getPool();
+  if (db) {
+    await db.query('DELETE FROM gamehub_auth_failures WHERE key_hash = $1', [keyHash]);
+    return;
+  }
+  await localMutation((store) => {
+    delete store.authFailures[keyHash];
   });
 }
 

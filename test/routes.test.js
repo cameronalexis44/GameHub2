@@ -143,6 +143,39 @@ test('private APIs require a session and keep account data separate', async () =
       headers: { Cookie: firstCookie },
     })).json(), []);
 
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const failedLogin = await post('/auth/login', {
+        email: 'first@example.com',
+        password: 'wrong password',
+      });
+      assert.equal(failedLogin.status, 401);
+    }
+    const successfulLogin = await post('/auth/login', {
+      email: 'first@example.com',
+      password: 'a memorable passphrase',
+    });
+    assert.equal(successfulLogin.status, 200);
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const failedLogin = await post('/auth/login', {
+        email: 'first@example.com',
+        password: 'wrong password',
+      });
+      assert.equal(failedLogin.status, attempt === 4 ? 429 : 401);
+    }
+    const otherAccountLogin = await post('/auth/login', {
+      email: 'second@example.com',
+      password: 'another memorable passphrase',
+    });
+    assert.equal(otherAccountLogin.status, 200);
+
+    for (let attempt = 0; attempt < 65; attempt++) {
+      const invalidLogin = await post('/auth/login', { email: 'invalid', password: '' });
+      assert.equal(invalidLogin.status, 400);
+    }
+    const ipLimit = await post('/auth/login', { email: 'invalid', password: '' });
+    assert.equal(ipLimit.status, 429);
+
     await post('/auth/logout', {}, firstCookie);
     const expiredAccess = await fetch(base + '/library', {
       headers: { Cookie: firstCookie },
