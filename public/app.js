@@ -26,7 +26,7 @@ async function api(path, options = {}) {
   return data;
 }
 
-const state = { devices: [], library: [], gameType: 'all', user: null };
+const state = { devices: [], library: [], wishlist: [], gameType: 'all', user: null };
 const safeUrl = (u) => (/^https?:\/\//i.test(u) ? u : '#');
 const thumb = (g, cls) => h('img', { src: g.image ? safeUrl(g.image) : '', alt: '', loading: 'lazy', class: cls });
 
@@ -64,7 +64,7 @@ async function enterApp(user) {
   $('account-email').textContent = user.email;
   $('account-status').textContent = '';
   try {
-    await Promise.all([renderDevices(), renderGameTypes(), loadLibrary()]);
+    await Promise.all([renderDevices(), renderGameTypes(), loadLibrary(), loadWishlist()]);
   } catch (err) {
     $('app-status').textContent = err.message;
   }
@@ -226,25 +226,148 @@ async function loadLibrary() {
   )));
 }
 
+async function loadWishlist() {
+  state.wishlist = await api('/wishlist');
+  const box = $('wishlist');
+  if (!state.wishlist.length) {
+    box.replaceChildren(h('p', { class: 'muted' }, 'Save recommendations here to keep track of games you want to play.'));
+    return;
+  }
+  box.replaceChildren(...state.wishlist.map((g) => h('article', { class: 'card' },
+    h('img', { src: g.image ? safeUrl(g.image) : '', alt: '', loading: 'lazy' }),
+    h('div', { class: 'body' },
+      h('h3', {}, g.name),
+      h('span', { class: 'tag' }, (g.genres || []).join(', '))),
+    h('div', { class: 'actions' },
+      h('button', {
+        class: 'ghost',
+        'aria-label': `Remove ${g.name} from Want to Play`,
+        onclick: async () => {
+          try {
+            await api('/wishlist/' + encodeURIComponent(String(g.id)), { method: 'DELETE' });
+            await loadWishlist();
+          } catch (err) {
+            $('app-status').textContent = err.message;
+          }
+        },
+      }, 'Remove')),
+  )));
+}
+
 // Recommendations -------------------------------------------------------
-$('recommend-btn').addEventListener('click', async () => {
-  const status = $('rec-status');
-  status.textContent = 'Finding games you might like…';
-  $('recs').replaceChildren();
-  try {
-    const { source, games } = await api('/recommendations');
-    status.textContent = source === 'ai'
-      ? 'Picked by AI from your ratings and notes.'
-      : source === 'mixed'
-        ? 'AI pick plus more games ranked by genre and popularity.'
-        : 'Ranked by genre and popularity. Configure Anthropic or Ollama for AI picks based on your notes.';
-    $('recs').replaceChildren(...games.map((g) => h('article', { class: 'card' },
+let shownRecommendations = [];
+let recommendationBusy = false;
+
+function renderRecommendations() {
+  $('recommend-btn').disabled = recommendationBusy;
+  const box = $('recs');
+  if (!shownRecommendations.length) {
+    box.replaceChildren();
+    return;
+  }
+  box.replaceChildren(...shownRecommendations.map((g) => {
+    const saved = state.wishlist.some((item) => String(item.id) === String(g.id));
+    return h('article', { class: 'card' },
       h('img', { src: g.image ? safeUrl(g.image) : '', alt: '', loading: 'lazy' }),
       h('div', { class: 'body' }, h('h3', {}, g.name), h('p', { class: 'reason' }, g.reason),
         h('span', { class: 'tag' }, (g.genres || []).join(', '))),
-      h('div', { class: 'actions' }, h('button', { 'aria-label': `View ${g.name}`, onclick: () => openGame(g.id) }, 'View game')),
-    )));
-  } catch (err) { status.textContent = err.message; }
+      h('div', { class: 'actions recommendation-card-actions' },
+        h('button', {
+          class: 'ghost',
+          'aria-label': `View ${g.name}`,
+          onclick: () => openGame(g.id),
+        }, 'View game'),
+        h('button', {
+          disabled: saved || recommendationBusy ? 'disabled' : null,
+          'aria-label': `Save ${g.name} to Want to Play`,
+          onclick: () => saveRecommendation(g),
+        }, saved ? 'Saved' : 'Yes, save'),
+        h('button', {
+          class: 'ghost',
+          disabled: recommendationBusy ? 'disabled' : null,
+          'aria-label': `Skip ${g.name} and suggest another`,
+          onclick: () => skipRecommendation(g),
+        }, 'No, next')),
+    );
+  }));
+}
+
+async function saveRecommendation(game) {
+  recommendationBusy = true;
+  renderRecommendations();
+  try {
+    await api('/wishlist', { method: 'POST', body: { game } });
+    await loadWishlist();
+    $('rec-status').textContent = `Saved ${game.name} to Want to Play.`;
+  } catch (err) {
+    $('rec-status').textContent = err.message;
+  } finally {
+    recommendationBusy = false;
+    renderRecommendations();
+  }
+}
+
+async function skipRecommendation(game) {
+  const index = shownRecommendations.findIndex((item) => String(item.id) === String(game.id));
+  if (index < 0) return;
+  recommendationBusy = true;
+  renderRecommendations();
+  $('rec-status').textContent = 'Finding another game based on your ratings…';
+  try {
+    const excludeIds = shownRecommendations.map((item) => String(item.id));
+    const { game: replacement } = await api(
+      '/recommendations/' + encodeURIComponent(String(game.id)) + '/reject',
+      { method: 'POST', body: { excludeIds } },
+    );
+    if (replacement) shownRecommendations.splice(index, 1, replacement);
+    else shownRecommendations.splice(index, 1);
+    $('rec-status').textContent = replacement
+      ? 'Skipped. Here’s another suggestion based on your library.'
+      : 'Skipped. No more new suggestions were found for your platforms.';
+  } catch (err) {
+    $('rec-status').textContent = err.message;
+  } finally {
+    recommendationBusy = false;
+    renderRecommendations();
+  }
+}
+
+$('recommend-btn').addEventListener('click', async () => {
+  const status = $('rec-status');
+  if (recommendationBusy) return;
+  recommendationBusy = true;
+  status.textContent = 'Finding games you might like…';
+  shownRecommendations = [];
+  renderRecommendations();
+  try {
+    const { source, games } = await api('/recommendations');
+    shownRecommendations = games;
+    status.textContent = !games.length
+      ? 'No new suggestions were found. Reset skipped games to include them again.'
+      : source === 'ai'
+        ? 'Picked by AI from your ratings and notes.'
+        : source === 'mixed'
+          ? 'AI pick plus more games ranked by genre and popularity.'
+          : 'Ranked by genre and popularity. Configure Anthropic or Ollama for AI picks based on your notes.';
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    recommendationBusy = false;
+    renderRecommendations();
+  }
+});
+
+$('reset-rejected-btn').addEventListener('click', async () => {
+  const button = $('reset-rejected-btn');
+  button.disabled = true;
+  try {
+    await api('/recommendations/rejected', { method: 'DELETE' });
+    $('rec-status').textContent = 'Skipped games cleared. Get suggestions to include them again.';
+  } catch (err) {
+    $('rec-status').textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
 });
 
 // Game page ---------------------------------------------------------------

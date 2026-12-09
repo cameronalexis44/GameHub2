@@ -5,10 +5,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import routes from '../src/routes.js';
+import { loadUserData } from '../src/services/store.js';
 
 test('private APIs require a session and keep account data separate', async () => {
   const previousFile = process.env.DATA_FILE;
   const previousRawgKey = process.env.RAWG_API_KEY;
+  const previousFetch = globalThis.fetch;
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'gamehub-routes-'));
   process.env.DATA_FILE = path.join(directory, 'db.json');
   process.env.RAWG_API_KEY = '';
@@ -37,6 +39,7 @@ test('private APIs require a session and keep account data separate', async () =
     });
     assert.equal(firstRegistration.status, 201);
     const firstCookie = firstRegistration.headers.get('set-cookie').split(';')[0];
+    const firstUser = (await firstRegistration.json()).user;
     assert.match(firstRegistration.headers.get('set-cookie'), /HttpOnly; SameSite=Strict/);
 
     const savedDevices = await fetch(base + '/devices', { headers: { Cookie: firstCookie } });
@@ -71,15 +74,74 @@ test('private APIs require a session and keep account data separate', async () =
     });
     assert.equal(saveResponse.status, 201);
 
+    const wishlistGame = {
+      id: 99,
+      name: 'Want Game',
+      image: 'https://media.rawg.io/want-game.jpg',
+      genres: ['RPG'],
+    };
+    const addWishlist = await post('/wishlist', { game: wishlistGame }, firstCookie);
+    assert.equal(addWishlist.status, 201);
+    assert.deepEqual(await (await fetch(base + '/wishlist', {
+      headers: { Cookie: firstCookie },
+    })).json(), [{ ...wishlistGame, id: '99' }]);
+
     const secondRegistration = await post('/auth/register', {
       email: 'second@example.com',
       password: 'another memorable passphrase',
     });
     const secondCookie = secondRegistration.headers.get('set-cookie').split(';')[0];
+    const secondUser = (await secondRegistration.json()).user;
     const secondLibrary = await fetch(base + '/library', {
       headers: { Cookie: secondCookie },
     });
     assert.deepEqual(await secondLibrary.json(), []);
+    assert.deepEqual(await (await fetch(base + '/wishlist', {
+      headers: { Cookie: secondCookie },
+    })).json(), []);
+
+    process.env.RAWG_API_KEY = 'test-key';
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(input);
+      if (url.hostname !== 'api.rawg.io') return previousFetch(input, options);
+      const results = url.searchParams.get('page') === '1' ? [
+        { id: 12, name: 'Owned Game', genres: [{ name: 'RPG' }], added: 40, metacritic: 80 },
+        { id: 99, name: 'Want Game', genres: [{ name: 'RPG' }], added: 35, metacritic: 80 },
+        { id: 101, name: 'Skipped Game', genres: [{ name: 'RPG' }], added: 30, metacritic: 80 },
+        { id: 102, name: 'Visible Game', genres: [{ name: 'RPG' }], added: 20, metacritic: 80 },
+        { id: 103, name: 'Replacement Game', genres: [{ name: 'RPG' }], added: 10, metacritic: 80 },
+      ] : [];
+      return new Response(JSON.stringify({ results }), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+    const reject = await post('/recommendations/101/reject', { excludeIds: [101, 102] }, firstCookie);
+    assert.equal(reject.status, 200);
+    assert.equal((await reject.json()).game.id, 103);
+    assert.deepEqual((await loadUserData(firstUser.id)).rejected, ['101']);
+    assert.deepEqual((await loadUserData(secondUser.id)).rejected, []);
+    const recommendations = await fetch(base + '/recommendations', {
+      headers: { Cookie: firstCookie },
+    });
+    const suggestedGames = (await recommendations.json()).games;
+    assert.equal(suggestedGames.some((game) => game.id === 101), false);
+    assert.equal(suggestedGames.some((game) => game.id === 12 || game.id === 99), false);
+
+    const clearRejected = await fetch(base + '/recommendations/rejected', {
+      method: 'DELETE',
+      headers: { Cookie: firstCookie, Origin: base.replace('/api', '') },
+    });
+    assert.equal(clearRejected.status, 204);
+    assert.deepEqual((await loadUserData(firstUser.id)).rejected, []);
+
+    const removeWishlist = await fetch(base + '/wishlist/99', {
+      method: 'DELETE',
+      headers: { Cookie: firstCookie, Origin: base.replace('/api', '') },
+    });
+    assert.equal(removeWishlist.status, 204);
+    assert.deepEqual(await (await fetch(base + '/wishlist', {
+      headers: { Cookie: firstCookie },
+    })).json(), []);
 
     await post('/auth/logout', {}, firstCookie);
     const expiredAccess = await fetch(base + '/library', {
@@ -93,6 +155,7 @@ test('private APIs require a session and keep account data separate', async () =
     else process.env.DATA_FILE = previousFile;
     if (previousRawgKey === undefined) delete process.env.RAWG_API_KEY;
     else process.env.RAWG_API_KEY = previousRawgKey;
+    globalThis.fetch = previousFetch;
     await fs.rm(directory, { recursive: true, force: true });
   }
 });

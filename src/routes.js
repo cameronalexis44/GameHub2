@@ -33,6 +33,23 @@ const catalogLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+async function recommendForUser(data, excludedIds = [], count = 6) {
+  if (!data.devices.length) throw httpError(400, 'Add at least one device first.');
+  if (!data.library.length) throw httpError(400, 'Rate a few games first.');
+  const excluded = new Set([
+    ...data.library.map((game) => String(game.id)),
+    ...data.wishlist.map((game) => String(game.id)),
+    ...data.rejected,
+    ...excludedIds.map(String),
+  ]);
+  const candidates = [...new Map(
+    (await popularGames(platformIds(data.devices)))
+      .filter((game) => !excluded.has(String(game.id)))
+      .map((game) => [String(game.id), game]),
+  ).values()];
+  return recommend(data.library, candidates, count);
+}
+
 router.use((req, res, next) => {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
   const origin = req.get('origin');
@@ -142,14 +159,67 @@ router.delete('/library/:id', requireAuth, wrap(async (req, res) => {
   res.status(204).end();
 }));
 
-// Recommendations -------------------------------------------------------
-router.get('/recommendations', requireAuth, wrap(async (req, res) => {
+// Want to play ----------------------------------------------------------
+router.get('/wishlist', requireAuth, wrap(async (req, res) =>
+  res.json((await loadUserData(req.user.id)).wishlist),
+));
+
+router.post('/wishlist', requireAuth, wrap(async (req, res) => {
+  const { game } = req.body || {};
+  const id = String(game?.id || '');
+  const name = typeof game?.name === 'string' ? game.name.trim() : '';
+  if (!/^\d{1,12}$/.test(id) || !name || name.length > 200) {
+    throw httpError(400, 'A valid game is required.');
+  }
   const db = await loadUserData(req.user.id);
-  if (!db.devices.length) throw httpError(400, 'Add at least one device first.');
-  if (!db.library.length) throw httpError(400, 'Rate a few games first.');
-  const owned = new Set(db.library.map((g) => g.id));
-  const candidates = (await popularGames(platformIds(db.devices))).filter((g) => !owned.has(g.id));
-  res.json(await recommend(db.library, candidates));
+  const entry = {
+    id,
+    name,
+    image: typeof game.image === 'string' && game.image.startsWith('https://')
+      ? game.image
+      : null,
+    genres: Array.isArray(game.genres)
+      ? game.genres.filter((genre) => typeof genre === 'string').slice(0, 20)
+      : [],
+  };
+  db.wishlist = [...db.wishlist.filter((item) => String(item.id) !== id), entry];
+  await saveUserData(req.user.id, db);
+  res.status(201).json(entry);
+}));
+
+router.delete('/wishlist/:id', requireAuth, wrap(async (req, res) => {
+  const db = await loadUserData(req.user.id);
+  db.wishlist = db.wishlist.filter((item) => String(item.id) !== req.params.id);
+  await saveUserData(req.user.id, db);
+  res.status(204).end();
+}));
+
+// Recommendations -------------------------------------------------------
+router.post('/recommendations/:id/reject', catalogLimiter, requireAuth, wrap(async (req, res) => {
+  const id = req.params.id;
+  if (!/^\d{1,12}$/.test(id)) throw httpError(400, 'Invalid game id.');
+  const db = await loadUserData(req.user.id);
+  const visibleIds = Array.isArray(req.body?.excludeIds)
+    ? req.body.excludeIds
+      .filter((value) => /^\d{1,12}$/.test(String(value)))
+      .slice(0, 20)
+      .map(String)
+    : [];
+  const result = await recommendForUser(db, [...visibleIds, id], 1);
+  db.rejected = [...new Set([...db.rejected, id])].slice(-500);
+  await saveUserData(req.user.id, db);
+  res.json({ source: result.source, game: result.games[0] || null });
+}));
+
+router.delete('/recommendations/rejected', requireAuth, wrap(async (req, res) => {
+  const db = await loadUserData(req.user.id);
+  db.rejected = [];
+  await saveUserData(req.user.id, db);
+  res.status(204).end();
+}));
+
+router.get('/recommendations', catalogLimiter, requireAuth, wrap(async (req, res) => {
+  res.json(await recommendForUser(await loadUserData(req.user.id)));
 }));
 
 export default router;

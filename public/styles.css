@@ -146,6 +146,7 @@ h2 { margin: 0 0 .9rem; font-size: 1.05rem; font-weight: 650; letter-spacing: -.
 .row { display: flex; gap: .55rem; }
 .between { justify-content: space-between; align-items: center; }
 .end { justify-content: flex-end; }
+.recommend-actions { display: flex; gap: .55rem; }
 
 input[type=search], textarea {
   width: 100%;
@@ -276,6 +277,8 @@ button.ghost:hover { border-color: rgba(194, 168, 121, .6); background: rgba(194
 .liked, .hated, .reason { margin: 0; font-size: .84rem; }
 .card .actions { display: flex; gap: .4rem; padding: 0 .9rem .9rem; }
 .card .actions button { padding: .42rem .75rem; font-size: .8rem; }
+.recommendation-card-actions { flex-wrap: wrap; }
+.recommendation-card-actions button { flex: 1 1 auto; }
 .muted { color: var(--muted); }
 
 dialog {
@@ -318,7 +321,8 @@ dialog textarea { resize: vertical; }
   .layout { gap: .5rem; padding-top: 1rem; }
   section { padding: 1rem; }
   .row.between { align-items: flex-start; flex-direction: column; }
-  #recommend-btn { width: 100%; }
+  .recommend-actions { width: 100%; flex-direction: column-reverse; }
+  .recommend-actions button { width: 100%; }
   .grid { grid-template-columns: 1fr; }
   .account-actions { flex-wrap: wrap; }
 }

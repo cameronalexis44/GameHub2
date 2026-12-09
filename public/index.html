@@ -77,12 +77,20 @@
           <div id="library" class="grid"></div>
         </section>
         <section>
+          <p class="eyebrow">Your next games</p>
+          <h2>Want to play</h2>
+          <div id="wishlist" class="grid"></div>
+        </section>
+        <section>
           <div class="row between">
             <div>
               <p class="eyebrow">Your next session</p>
               <h2>Suggested for you</h2>
             </div>
-            <button id="recommend-btn">Get suggestions</button>
+            <div class="recommend-actions">
+              <button id="reset-rejected-btn" class="ghost" type="button">Reset skipped games</button>
+              <button id="recommend-btn">Get suggestions</button>
+            </div>
           </div>
           <p id="rec-status" class="muted" role="status" aria-live="polite"></p>
           <div id="recs" class="grid"></div>

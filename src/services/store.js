@@ -3,8 +3,19 @@ import path from 'node:path';
 import { Pool } from 'pg';
 
 const file = () => process.env.DATA_FILE || path.join(process.cwd(), 'data', 'db.json');
-const emptyData = () => ({ devices: [], library: [] });
+const emptyData = () => ({ devices: [], library: [], wishlist: [], rejected: [] });
 const emptyStore = () => ({ users: [], sessions: [], accounts: {} });
+
+function normalizeUserData(data = {}) {
+  return {
+    ...emptyData(),
+    ...data,
+    devices: Array.isArray(data.devices) ? data.devices : [],
+    library: Array.isArray(data.library) ? data.library : [],
+    wishlist: Array.isArray(data.wishlist) ? data.wishlist : [],
+    rejected: Array.isArray(data.rejected) ? data.rejected.map(String) : [],
+  };
+}
 
 let pool;
 let localQueue = Promise.resolve();
@@ -91,8 +102,15 @@ export async function initializeStore() {
     CREATE TABLE IF NOT EXISTS gamehub_user_data (
       user_id TEXT PRIMARY KEY REFERENCES gamehub_users(id) ON DELETE CASCADE,
       devices JSONB NOT NULL DEFAULT '[]'::jsonb,
-      library JSONB NOT NULL DEFAULT '[]'::jsonb
+      library JSONB NOT NULL DEFAULT '[]'::jsonb,
+      wishlist JSONB NOT NULL DEFAULT '[]'::jsonb,
+      rejected JSONB NOT NULL DEFAULT '[]'::jsonb
     );
+  `);
+  await db.query(`
+    ALTER TABLE gamehub_user_data
+      ADD COLUMN IF NOT EXISTS wishlist JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS rejected JSONB NOT NULL DEFAULT '[]'::jsonb
   `);
   await db.query('DELETE FROM gamehub_sessions WHERE expires_at <= $1', [Date.now()]);
 }
@@ -188,29 +206,37 @@ export async function loadUserData(userId) {
   const db = getPool();
   if (db) {
     const result = await db.query(
-      'SELECT devices, library FROM gamehub_user_data WHERE user_id = $1',
+      'SELECT devices, library, wishlist, rejected FROM gamehub_user_data WHERE user_id = $1',
       [userId],
     );
-    return result.rows[0] || emptyData();
+    return normalizeUserData(result.rows[0]);
   }
-  return localRead((store) => store.accounts[userId] || emptyData());
+  return localRead((store) => normalizeUserData(store.accounts[userId]));
 }
 
 export async function saveUserData(userId, data) {
+  const normalized = normalizeUserData(data);
   const db = getPool();
   if (db) {
     await db.query(`
-      INSERT INTO gamehub_user_data (user_id, devices, library)
-      VALUES ($1, $2::jsonb, $3::jsonb)
+      INSERT INTO gamehub_user_data (user_id, devices, library, wishlist, rejected)
+      VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, $5::jsonb)
       ON CONFLICT (user_id)
-      DO UPDATE SET devices = EXCLUDED.devices, library = EXCLUDED.library
-    `, [userId, JSON.stringify(data.devices), JSON.stringify(data.library)]);
+      DO UPDATE SET
+        devices = EXCLUDED.devices,
+        library = EXCLUDED.library,
+        wishlist = EXCLUDED.wishlist,
+        rejected = EXCLUDED.rejected
+    `, [
+      userId,
+      JSON.stringify(normalized.devices),
+      JSON.stringify(normalized.library),
+      JSON.stringify(normalized.wishlist),
+      JSON.stringify(normalized.rejected),
+    ]);
     return;
   }
   await localMutation((store) => {
-    store.accounts[userId] = {
-      devices: data.devices,
-      library: data.library,
-    };
+    store.accounts[userId] = normalized;
   });
 }

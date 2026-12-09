@@ -9,6 +9,7 @@ Tell Gamehub which devices you play on, add the games you own, rate them, and wr
 - **Personal accounts:** create an account to keep your devices and library private to you.
 - **Library:** add owned games, rate 1-10, and note what you liked and hated.
 - **AI suggestions:** Claude or a local Ollama model reads your ratings and notes and picks from a pool of popular, well-reviewed games on your platforms. Without either AI provider, a genre and popularity ranking is used instead.
+- **Want to play:** save recommendations to a personal list. Skip a suggestion to get a replacement; skipped games stay excluded until you reset them.
 - **Game page:** short description plus store links for every platform.
 - **PC price finder:** lists the cheapest current deals from authorized stores (Steam, GOG, Humble, Fanatical, and others) with direct links.
 
@@ -74,9 +75,13 @@ src/services/
 | GET | `/api/games/:id` | Details, buy links, PC price comparison |
 | GET / POST | `/api/library` | List or add/update a rated game |
 | DELETE | `/api/library/:id` | Remove a game |
+| GET / POST | `/api/wishlist` | List or save a game to Want to Play |
+| DELETE | `/api/wishlist/:id` | Remove a game from Want to Play |
 | GET | `/api/recommendations` | Suggestions based on your library |
+| POST | `/api/recommendations/:id/reject` | Skip a suggestion and get a replacement |
+| DELETE | `/api/recommendations/rejected` | Allow previously skipped games to be suggested again |
 
-Library, device, search, game details, and recommendation routes require a signed-in account.
+Library, Want to Play, device, search, game details, and recommendation routes require a signed-in account.
 
 ## Notes and limits
 

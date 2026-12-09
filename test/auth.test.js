@@ -23,8 +23,15 @@ test('accounts have isolated libraries and can resume a secure session', async (
     assert.deepEqual(await loadUserData(first.id), {
       devices: ['pc'],
       library: [{ id: 1, name: 'Game' }],
+      wishlist: [],
+      rejected: [],
     });
-    assert.deepEqual(await loadUserData(second.id), { devices: [], library: [] });
+    assert.deepEqual(await loadUserData(second.id), {
+      devices: [],
+      library: [],
+      wishlist: [],
+      rejected: [],
+    });
     assert.equal((await loginAccount('PLAYER@example.com', 'correct horse battery')).id, first.id);
 
     const token = await createLoginSession(first.id);
