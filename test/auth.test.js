@@ -25,12 +25,14 @@ test('accounts have isolated libraries and can resume a secure session', async (
       library: [{ id: 1, name: 'Game' }],
       wishlist: [],
       rejected: [],
+      ignoredSteamApps: [],
     });
     assert.deepEqual(await loadUserData(second.id), {
       devices: [],
       library: [],
       wishlist: [],
       rejected: [],
+      ignoredSteamApps: [],
     });
     assert.equal((await loginAccount('PLAYER@example.com', 'correct horse battery')).id, first.id);
 

@@ -7,7 +7,7 @@ Tell Gamehub which devices you play on, add the games you own, rate them, and wr
 - **Devices:** pick the platforms you play on (PC, PS5, Xbox, Switch, mobile, and more). Search and suggestions are limited to those platforms.
 - **Browse by type:** browse or filter searches by genres and game traits, including FPS, story-rich, choices matter, horror, and co-op.
 - **Personal accounts:** create an account to keep your devices and library private to you.
-- **Library:** add owned games, rate 1-10, and note what you liked and hated.
+- **Library:** add owned games, rate 1-10, and note what you liked and hated. Link Steam to import games and playtime, including games with zero recorded playtime.
 - **AI suggestions:** Claude or a local Ollama model reads your ratings and notes and picks from a pool of popular, well-reviewed games on your platforms. Without either AI provider, a genre and popularity ranking is used instead.
 - **Want to play:** save recommendations to a personal list. Skip a suggestion to get a replacement; skipped games stay excluded until you reset them.
 - **Game page:** short description plus store links for every platform.
@@ -32,6 +32,8 @@ For free, local AI recommendations, install [Ollama](https://ollama.com/), downl
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `RAWG_API_KEY` | yes | Game catalog, descriptions, popularity, store links. Free at https://rawg.io/apidocs |
+| `STEAM_API_KEY` | no | Enables Steam account linking and library imports. Create a key at https://steamcommunity.com/dev/apikey |
+| `APP_URL` | no | Canonical app URL used for Steam OpenID callbacks, e.g. `https://your-app.vercel.app` |
 | `ANTHROPIC_API_KEY` | no | Enables AI recommendations; takes priority over Ollama |
 | `ANTHROPIC_MODEL` | no | Defaults to `claude-sonnet-5-5` |
 | `OLLAMA_MODEL` | no | Local model name, e.g. `llama3.2`; enables Ollama when no Anthropic key is set |
@@ -41,6 +43,8 @@ For free, local AI recommendations, install [Ollama](https://ollama.com/), downl
 ## Public deployment
 
 Deploy this as a Node.js web service with a managed PostgreSQL database; static-only hosting is not sufficient. Configure the host to run `npm ci` and `npm start`, then set `NODE_ENV=production`, `DATABASE_URL`, and `RAWG_API_KEY` in its secret environment settings. The app creates its tables on startup. Use HTTPS so secure session cookies work. Never commit `.env` or database credentials.
+
+To enable Steam imports, also set `STEAM_API_KEY` and `APP_URL` in the hosting provider's secret environment settings. `APP_URL` must be the canonical HTTPS deployment origin (without a path). Users link through Steam OpenID; Gamehub never asks for their Steam password. Steam's **Game details** privacy setting must be Public. Gamehub imports the library and playtime on linking, and users can sync again later. Imported games start unrated, can be rated or removed, and removed Steam games stay excluded from future syncs. Unlinking Steam does not delete already imported games. Steam's API may omit unplayed free-to-play games.
 
 When `DATABASE_URL` is set, each account's devices and library are stored separately in PostgreSQL. Without it, local development uses the single-instance JSON file. A production deployment must use PostgreSQL; the server will refuse to start in production without `DATABASE_URL`.
 
@@ -77,6 +81,11 @@ src/services/
 | GET | `/api/games/:id` | Details, buy links, PC price comparison |
 | GET / POST | `/api/library` | List or add/update a rated game |
 | DELETE | `/api/library/:id` | Remove a game |
+| GET | `/api/steam/account` | Get Steam link status |
+| GET | `/api/steam/link` | Start Steam OpenID linking |
+| GET | `/api/steam/callback` | Complete Steam linking |
+| POST | `/api/steam/sync` | Import or refresh Steam library and playtime |
+| DELETE | `/api/steam/link` | Unlink Steam without deleting imported games |
 | GET / POST | `/api/wishlist` | List or save a game to Want to Play |
 | DELETE | `/api/wishlist/:id` | Remove a game from Want to Play |
 | GET | `/api/recommendations` | Suggestions based on your library |
@@ -99,7 +108,7 @@ npm test
 
 ## Possible future features
 
-Wishlists with price alerts, import from Steam, and a "play next" queue.
+Wishlists with price alerts and a "play next" queue.
 
 ## License
 

@@ -93,6 +93,8 @@ button, input, textarea { font: inherit; color: inherit; }
 .account-actions > span:first-child { max-width: 100%; color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
 .account-actions #account-status { color: var(--rose); font-size: .75rem; }
 .account-actions button { padding: .38rem .7rem; font-size: .78rem; }
+.steam-controls { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; }
+.steam-controls #steam-status { color: var(--muted); font-size: .75rem; }
 .status-dot {
   width: 7px;
   height: 7px;
@@ -325,6 +327,7 @@ dialog textarea { resize: vertical; }
   .recommend-actions button { width: 100%; }
   .grid { grid-template-columns: 1fr; }
   .account-actions { flex-wrap: wrap; }
+  .steam-controls { width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; }

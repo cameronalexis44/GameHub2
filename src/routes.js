@@ -1,12 +1,18 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { PLATFORMS, platformIds } from './platforms.js';
 import {
+  consumeSteamLinkState,
   clearAuthFailures,
+  createSteamLinkState,
+  getSteamAccount,
   getAuthFailureState,
+  linkSteamAccount,
   loadUserData,
   recordAuthFailure,
   saveUserData,
+  unlinkSteamAccount,
 } from './services/store.js';
 import {
   authFailureKey,
@@ -22,6 +28,7 @@ import {
 import { GAME_TYPES, searchGames, popularGames, gameDetails } from './services/rawg.js';
 import { findBestPrice } from './services/prices.js';
 import { recommend } from './services/recommend.js';
+import { fetchOwnedSteamGames, STEAM_OPENID_ENDPOINT, verifySteamOpenId } from './services/steam.js';
 import { httpError, clamp } from './util.js';
 
 const router = Router();
@@ -29,6 +36,7 @@ const wrap = (fn) => (req, res, next) => fn(req, res).catch(next);
 const AUTH_FAILURE_WINDOW_MS = 15 * 60 * 1000;
 const ACCOUNT_LOGIN_FAILURE_LIMIT = 5;
 const IP_LOGIN_FAILURE_LIMIT = 75;
+const STEAM_LINK_STATE_TTL_MS = 10 * 60 * 1000;
 const registrationIpLimiter = rateLimit({
   windowMs: AUTH_FAILURE_WINDOW_MS,
   limit: IP_LOGIN_FAILURE_LIMIT,
@@ -46,19 +54,57 @@ const catalogLimiter = rateLimit({
 
 async function recommendForUser(data, excludedIds = [], count = 6) {
   if (!data.devices.length) throw httpError(400, 'Add at least one device first.');
-  if (!data.library.length) throw httpError(400, 'Rate a few games first.');
+  const ratedLibrary = data.library.filter((game) => Number.isFinite(game.rating));
+  if (!ratedLibrary.length) throw httpError(400, 'Rate a few games first.');
   const excluded = new Set([
     ...data.library.map((game) => String(game.id)),
     ...data.wishlist.map((game) => String(game.id)),
     ...data.rejected,
     ...excludedIds.map(String),
   ]);
+  const ownedTitles = new Set(
+    [...data.library, ...data.wishlist].map((game) => normalizeTitle(game.name)).filter(Boolean),
+  );
   const candidates = [...new Map(
     (await popularGames(platformIds(data.devices)))
-      .filter((game) => !excluded.has(String(game.id)))
+      .filter((game) =>
+        !excluded.has(String(game.id)) && !ownedTitles.has(normalizeTitle(game.name)))
       .map((game) => [String(game.id), game]),
   ).values()];
-  return recommend(data.library, candidates, count);
+  return recommend(ratedLibrary, candidates, count);
+}
+
+function getApplicationUrl(req) {
+  let url;
+  try {
+    if (process.env.APP_URL) url = new URL(process.env.APP_URL);
+    else if (process.env.NODE_ENV !== 'production') {
+      url = new URL(`${req.protocol}://${req.get('host')}`);
+    } else {
+      throw new Error('APP_URL is required in production.');
+    }
+  } catch {
+    throw httpError(500, 'Configure APP_URL before enabling Steam linking.');
+  }
+  if (process.env.NODE_ENV === 'production' && url.protocol !== 'https:') {
+    throw httpError(500, 'APP_URL must use HTTPS in production.');
+  }
+  return new URL(url.origin);
+}
+
+function steamResultUrl(appUrl, result) {
+  const url = new URL('/', appUrl);
+  url.searchParams.set('steam', result);
+  return url.toString();
+}
+
+function normalizeTitle(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
 }
 
 function retryAfterSeconds(state, limit, now = Date.now()) {
@@ -162,6 +208,139 @@ router.post('/auth/logout', wrap(async (req, res) => {
   res.status(204).end();
 }));
 
+router.get('/steam/account', requireAuth, wrap(async (req, res) => {
+  const steamId = await getSteamAccount(req.user.id);
+  res.json({
+    configured: Boolean(process.env.STEAM_API_KEY),
+    linked: Boolean(steamId),
+    steamId,
+  });
+}));
+
+router.get('/steam/link', requireAuth, wrap(async (req, res) => {
+  if (!process.env.STEAM_API_KEY) {
+    throw httpError(503, 'Steam import is not configured on this site.');
+  }
+  const appUrl = getApplicationUrl(req);
+  const state = randomBytes(32).toString('base64url');
+  const stateHash = createHash('sha256').update(state).digest('hex');
+  await createSteamLinkState(
+    stateHash,
+    req.user.id,
+    Date.now() + STEAM_LINK_STATE_TTL_MS,
+  );
+  const callbackUrl = new URL('/api/steam/callback', appUrl);
+  callbackUrl.searchParams.set('state', state);
+  const params = new URLSearchParams({
+    'openid.ns': 'http://specs.openid.net/auth/2.0',
+    'openid.mode': 'checkid_setup',
+    'openid.return_to': callbackUrl.toString(),
+    'openid.realm': `${appUrl.origin}/`,
+    'openid.identity': 'http://specs.openid.net/auth/2.0/identifier_select',
+    'openid.claimed_id': 'http://specs.openid.net/auth/2.0/identifier_select',
+  });
+  res.redirect(`${STEAM_OPENID_ENDPOINT}?${params}`);
+}));
+
+router.get('/steam/callback', wrap(async (req, res) => {
+  const appUrl = getApplicationUrl(req);
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+  if (!/^[A-Za-z0-9_-]{43}$/.test(state)) {
+    throw httpError(400, 'Steam link state is invalid or expired.');
+  }
+  const stateHash = createHash('sha256').update(state).digest('hex');
+  if (req.query['openid.mode'] === 'cancel') {
+    const userId = await consumeSteamLinkState(stateHash, Date.now());
+    res.redirect(steamResultUrl(appUrl, userId ? 'cancelled' : 'expired'));
+    return;
+  }
+
+  const callbackUrl = new URL('/api/steam/callback', appUrl);
+  callbackUrl.searchParams.set('state', state);
+  const steamId = await verifySteamOpenId(req.query, callbackUrl.toString());
+  const userId = await consumeSteamLinkState(stateHash, Date.now());
+  if (!userId) {
+    res.redirect(steamResultUrl(appUrl, 'expired'));
+    return;
+  }
+  try {
+    await linkSteamAccount(userId, steamId);
+  } catch (err) {
+    if (err.code === '23505') {
+      res.redirect(steamResultUrl(appUrl, 'already-linked'));
+      return;
+    }
+    throw err;
+  }
+  res.redirect(steamResultUrl(appUrl, 'linked'));
+}));
+
+router.post('/steam/sync', catalogLimiter, requireAuth, wrap(async (req, res) => {
+  const steamId = await getSteamAccount(req.user.id);
+  if (!steamId) throw httpError(409, 'Link a Steam account before importing games.');
+  const games = await fetchOwnedSteamGames(steamId, process.env.STEAM_API_KEY);
+  const data = await loadUserData(req.user.id);
+  const ignored = new Set(data.ignoredSteamApps);
+  const processed = new Set();
+  let added = 0;
+  let updated = 0;
+  let skipped = 0;
+
+  for (const game of games) {
+    const appId = String(game.appid || '');
+    const name = typeof game.name === 'string' ? game.name.trim() : '';
+    if (!/^\d{1,12}$/.test(appId) || !name || processed.has(appId)) continue;
+    processed.add(appId);
+    if (ignored.has(appId)) {
+      skipped++;
+      continue;
+    }
+
+    const existingIndex = data.library.findIndex(
+      (item) => String(item.steamAppId || '') === appId,
+    );
+    const matchedIndex = existingIndex >= 0
+      ? existingIndex
+      : data.library.findIndex((item) =>
+        item.source !== 'steam'
+        && !item.steamAppId
+        && normalizeTitle(item.name) === normalizeTitle(name));
+    const existing = matchedIndex >= 0 ? data.library[matchedIndex] : null;
+    const iconHash = String(game.img_icon_url || '');
+    const image = /^[a-f\d]{1,128}$/i.test(iconHash)
+      ? `https://media.steampowered.com/steamcommunity/public/images/apps/${appId}/${iconHash}.jpg`
+      : null;
+    const entry = {
+      ...(existing || {}),
+      id: existing?.id || `steam-${appId}`,
+      name: existing?.source === 'steam' ? name : (existing?.name || name),
+      image: image || existing?.image || null,
+      genres: Array.isArray(existing?.genres) ? existing.genres : [],
+      rating: existing ? existing.rating : null,
+      liked: existing?.liked || '',
+      hated: existing?.hated || '',
+      source: 'steam',
+      steamAppId: appId,
+      playtimeMinutes: Math.max(0, Math.floor(Number(game.playtime_forever) || 0)),
+    };
+    if (matchedIndex >= 0) {
+      data.library[matchedIndex] = entry;
+      updated++;
+    } else {
+      data.library.push(entry);
+      added++;
+    }
+  }
+
+  await saveUserData(req.user.id, data);
+  res.json({ added, updated, skipped });
+}));
+
+router.delete('/steam/link', requireAuth, wrap(async (req, res) => {
+  await unlinkSteamAccount(req.user.id);
+  res.status(204).end();
+}));
+
 router.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
 router.get('/platforms', (_req, res) =>
@@ -213,6 +392,7 @@ router.post('/library', requireAuth, wrap(async (req, res) => {
   const { game, rating, liked = '', hated = '' } = req.body || {};
   if (!game?.id || !game?.name) throw httpError(400, 'Missing game');
   const db = await loadUserData(req.user.id);
+  const existing = db.library.find((entry) => String(entry.id) === String(game.id));
   const entry = {
     id: game.id,
     name: game.name,
@@ -221,14 +401,23 @@ router.post('/library', requireAuth, wrap(async (req, res) => {
     rating: clamp(Number(rating) || 5, 1, 10),
     liked: String(liked).slice(0, 500),
     hated: String(hated).slice(0, 500),
+    ...(existing?.source === 'steam' ? {
+      source: 'steam',
+      steamAppId: existing.steamAppId,
+      playtimeMinutes: existing.playtimeMinutes,
+    } : {}),
   };
-  db.library = [...db.library.filter((g) => g.id !== entry.id), entry];
+  db.library = [...db.library.filter((g) => String(g.id) !== String(entry.id)), entry];
   await saveUserData(req.user.id, db);
   res.status(201).json(entry);
 }));
 
 router.delete('/library/:id', requireAuth, wrap(async (req, res) => {
   const db = await loadUserData(req.user.id);
+  const removed = db.library.find((game) => String(game.id) === req.params.id);
+  if (removed?.source === 'steam' && removed.steamAppId) {
+    db.ignoredSteamApps = [...new Set([...db.ignoredSteamApps, String(removed.steamAppId)])];
+  }
   db.library = db.library.filter((g) => String(g.id) !== req.params.id);
   await saveUserData(req.user.id, db);
   res.status(204).end();

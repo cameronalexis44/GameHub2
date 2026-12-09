@@ -4,8 +4,21 @@ import { Pool } from 'pg';
 
 const file = () => process.env.DATA_FILE || path.join(process.cwd(), 'data', 'db.json');
 const AUTH_FAILURE_WINDOW_MS = 15 * 60 * 1000;
-const emptyData = () => ({ devices: [], library: [], wishlist: [], rejected: [] });
-const emptyStore = () => ({ users: [], sessions: [], accounts: {}, authFailures: {} });
+const emptyData = () => ({
+  devices: [],
+  library: [],
+  wishlist: [],
+  rejected: [],
+  ignoredSteamApps: [],
+});
+const emptyStore = () => ({
+  users: [],
+  sessions: [],
+  accounts: {},
+  authFailures: {},
+  steamAccounts: {},
+  steamLinkStates: {},
+});
 
 function normalizeUserData(data = {}) {
   return {
@@ -15,6 +28,9 @@ function normalizeUserData(data = {}) {
     library: Array.isArray(data.library) ? data.library : [],
     wishlist: Array.isArray(data.wishlist) ? data.wishlist : [],
     rejected: Array.isArray(data.rejected) ? data.rejected.map(String) : [],
+    ignoredSteamApps: Array.isArray(data.ignoredSteamApps || data.ignored_steam_apps)
+      ? (data.ignoredSteamApps || data.ignored_steam_apps).map(String)
+      : [],
   };
 }
 
@@ -42,6 +58,8 @@ function parseLocalStore(text) {
     sessions: parsed.sessions || [],
     accounts: parsed.accounts || {},
     authFailures: parsed.authFailures || {},
+    steamAccounts: parsed.steamAccounts || {},
+    steamLinkStates: parsed.steamLinkStates || {},
     legacyData: parsed.legacyData || legacyData,
   };
   delete db.devices;
@@ -108,23 +126,38 @@ export async function initializeStore() {
     );
     CREATE INDEX IF NOT EXISTS gamehub_auth_failures_window_idx
       ON gamehub_auth_failures (window_started_at);
+    CREATE TABLE IF NOT EXISTS gamehub_steam_accounts (
+      user_id TEXT PRIMARY KEY REFERENCES gamehub_users(id) ON DELETE CASCADE,
+      steam_id TEXT NOT NULL UNIQUE,
+      linked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS gamehub_steam_link_states (
+      state_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES gamehub_users(id) ON DELETE CASCADE,
+      expires_at BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS gamehub_steam_link_states_expiry_idx
+      ON gamehub_steam_link_states (expires_at);
     CREATE TABLE IF NOT EXISTS gamehub_user_data (
       user_id TEXT PRIMARY KEY REFERENCES gamehub_users(id) ON DELETE CASCADE,
       devices JSONB NOT NULL DEFAULT '[]'::jsonb,
       library JSONB NOT NULL DEFAULT '[]'::jsonb,
       wishlist JSONB NOT NULL DEFAULT '[]'::jsonb,
-      rejected JSONB NOT NULL DEFAULT '[]'::jsonb
+      rejected JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ignored_steam_apps JSONB NOT NULL DEFAULT '[]'::jsonb
     );
   `);
   await db.query(`
     ALTER TABLE gamehub_user_data
       ADD COLUMN IF NOT EXISTS wishlist JSONB NOT NULL DEFAULT '[]'::jsonb,
-      ADD COLUMN IF NOT EXISTS rejected JSONB NOT NULL DEFAULT '[]'::jsonb
+      ADD COLUMN IF NOT EXISTS rejected JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS ignored_steam_apps JSONB NOT NULL DEFAULT '[]'::jsonb
   `);
   await db.query('DELETE FROM gamehub_sessions WHERE expires_at <= $1', [Date.now()]);
   await db.query('DELETE FROM gamehub_auth_failures WHERE window_started_at <= $1', [
     Date.now() - AUTH_FAILURE_WINDOW_MS,
   ]);
+  await db.query('DELETE FROM gamehub_steam_link_states WHERE expires_at <= $1', [Date.now()]);
 }
 
 export async function findUserByEmail(email) {
@@ -279,11 +312,89 @@ export async function clearAuthFailures(keyHash) {
   });
 }
 
+export async function createSteamLinkState(stateHash, userId, expiresAt) {
+  const db = getPool();
+  if (db) {
+    await db.query(
+      'INSERT INTO gamehub_steam_link_states (state_hash, user_id, expires_at) VALUES ($1, $2, $3)',
+      [stateHash, userId, expiresAt],
+    );
+    return;
+  }
+  await localMutation((store) => {
+    store.steamLinkStates[stateHash] = { userId, expiresAt };
+  });
+}
+
+export async function consumeSteamLinkState(stateHash, now) {
+  const db = getPool();
+  if (db) {
+    const result = await db.query(
+      'DELETE FROM gamehub_steam_link_states WHERE state_hash = $1 AND expires_at > $2 RETURNING user_id',
+      [stateHash, now],
+    );
+    return result.rows[0]?.user_id || null;
+  }
+  return localMutation((store) => {
+    const state = store.steamLinkStates[stateHash];
+    delete store.steamLinkStates[stateHash];
+    return state && state.expiresAt > now ? state.userId : null;
+  });
+}
+
+export async function getSteamAccount(userId) {
+  const db = getPool();
+  if (db) {
+    const result = await db.query(
+      'SELECT steam_id FROM gamehub_steam_accounts WHERE user_id = $1',
+      [userId],
+    );
+    return result.rows[0]?.steam_id || null;
+  }
+  return localRead((store) => store.steamAccounts[userId] || null);
+}
+
+export async function linkSteamAccount(userId, steamId) {
+  const db = getPool();
+  if (db) {
+    await db.query(`
+      INSERT INTO gamehub_steam_accounts (user_id, steam_id)
+      VALUES ($1, $2)
+      ON CONFLICT (user_id) DO UPDATE SET
+        steam_id = EXCLUDED.steam_id,
+        linked_at = NOW()
+    `, [userId, steamId]);
+    return;
+  }
+  await localMutation((store) => {
+    const linkedUser = Object.entries(store.steamAccounts)
+      .find(([id, linkedSteamId]) => id !== userId && linkedSteamId === steamId);
+    if (linkedUser) {
+      const error = new Error('Steam account is already linked.');
+      error.code = '23505';
+      throw error;
+    }
+    store.steamAccounts[userId] = steamId;
+  });
+}
+
+export async function unlinkSteamAccount(userId) {
+  const db = getPool();
+  if (db) {
+    await db.query('DELETE FROM gamehub_steam_accounts WHERE user_id = $1', [userId]);
+    return;
+  }
+  await localMutation((store) => {
+    delete store.steamAccounts[userId];
+  });
+}
+
 export async function loadUserData(userId) {
   const db = getPool();
   if (db) {
     const result = await db.query(
-      'SELECT devices, library, wishlist, rejected FROM gamehub_user_data WHERE user_id = $1',
+      `SELECT devices, library, wishlist, rejected, ignored_steam_apps
+       FROM gamehub_user_data WHERE user_id = $1`,
       [userId],
     );
     return normalizeUserData(result.rows[0]);
@@ -296,20 +407,24 @@ export async function saveUserData(userId, data) {
   const db = getPool();
   if (db) {
     await db.query(`
-      INSERT INTO gamehub_user_data (user_id, devices, library, wishlist, rejected)
-      VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, $5::jsonb)
+      INSERT INTO gamehub_user_data (
+        user_id, devices, library, wishlist, rejected, ignored_steam_apps
+      )
+      VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb)
       ON CONFLICT (user_id)
       DO UPDATE SET
         devices = EXCLUDED.devices,
         library = EXCLUDED.library,
         wishlist = EXCLUDED.wishlist,
-        rejected = EXCLUDED.rejected
+        rejected = EXCLUDED.rejected,
+        ignored_steam_apps = EXCLUDED.ignored_steam_apps
     `, [
       userId,
       JSON.stringify(normalized.devices),
       JSON.stringify(normalized.library),
       JSON.stringify(normalized.wishlist),
       JSON.stringify(normalized.rejected),
+      JSON.stringify(normalized.ignoredSteamApps),
     ]);
     return;
   }

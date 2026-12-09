@@ -26,9 +26,22 @@ async function api(path, options = {}) {
   return data;
 }
 
-const state = { devices: [], library: [], wishlist: [], gameType: 'all', user: null };
+const state = {
+  devices: [],
+  library: [],
+  wishlist: [],
+  steamAccount: null,
+  gameType: 'all',
+  user: null,
+};
 const safeUrl = (u) => (/^https?:\/\//i.test(u) ? u : '#');
 const thumb = (g, cls) => h('img', { src: g.image ? safeUrl(g.image) : '', alt: '', loading: 'lazy', class: cls });
+const formatPlaytime = (minutes) => {
+  const total = Math.max(0, Math.floor(Number(minutes) || 0));
+  if (total < 60) return `${total} min on Steam`;
+  const hours = total / 60;
+  return `${hours < 10 ? hours.toFixed(1) : Math.round(hours)} hr on Steam`;
+};
 
 let authMode = 'login';
 function setAuthMode(mode) {
@@ -64,7 +77,13 @@ async function enterApp(user) {
   $('account-email').textContent = user.email;
   $('account-status').textContent = '';
   try {
-    await Promise.all([renderDevices(), renderGameTypes(), loadLibrary(), loadWishlist()]);
+    await Promise.all([
+      renderDevices(),
+      renderGameTypes(),
+      loadLibrary(),
+      loadWishlist(),
+      loadSteamAccount(),
+    ]);
   } catch (err) {
     $('app-status').textContent = err.message;
   }
@@ -100,6 +119,64 @@ $('logout-btn').addEventListener('click', async () => {
     showSignIn();
   } catch (err) {
     $('account-status').textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+async function loadSteamAccount() {
+  const account = await api('/steam/account');
+  state.steamAccount = account;
+  const linkButton = $('steam-link-btn');
+  const syncButton = $('steam-sync-btn');
+  const unlinkButton = $('steam-unlink-btn');
+
+  if (account.linked) {
+    $('steam-status').textContent = account.configured
+      ? `Steam linked · ${account.steamId}`
+      : 'Steam linked, but imports are not configured by the site owner.';
+    linkButton.hidden = true;
+    syncButton.hidden = !account.configured;
+    unlinkButton.hidden = false;
+  } else {
+    $('steam-status').textContent = account.configured
+      ? 'Steam game details must be Public to import your library.'
+      : 'Steam linking is not configured by the site owner yet.';
+    linkButton.hidden = !account.configured;
+    syncButton.hidden = true;
+    unlinkButton.hidden = true;
+  }
+}
+
+async function syncSteamLibrary() {
+  const button = $('steam-sync-btn');
+  button.disabled = true;
+  $('steam-status').textContent = 'Importing your Steam library…';
+  try {
+    const result = await api('/steam/sync', { method: 'POST' });
+    await loadLibrary();
+    $('steam-status').textContent =
+      `Steam sync complete: ${result.added} added, ${result.updated} updated, ${result.skipped} removed games skipped.`;
+  } catch (err) {
+    $('steam-status').textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$('steam-link-btn').addEventListener('click', () => {
+  window.location.assign('/api/steam/link');
+});
+$('steam-sync-btn').addEventListener('click', syncSteamLibrary);
+$('steam-unlink-btn').addEventListener('click', async () => {
+  const button = $('steam-unlink-btn');
+  button.disabled = true;
+  try {
+    await api('/steam/link', { method: 'DELETE' });
+    await loadSteamAccount();
+    $('steam-status').textContent = 'Steam unlinked. Imported games remain in your library.';
+  } catch (err) {
+    $('steam-status').textContent = err.message;
   } finally {
     button.disabled = false;
   }
@@ -198,11 +275,15 @@ $('rate-range').addEventListener('input', (e) => ($('rate-out').textContent = e.
 $('rate-cancel').addEventListener('click', () => $('rate-dialog').close());
 $('rate-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  await api('/library', { method: 'POST', body: {
-    game: rating, rating: $('rate-range').value, liked: $('rate-liked').value, hated: $('rate-hated').value,
-  } });
-  $('rate-dialog').close();
-  loadLibrary();
+  try {
+    await api('/library', { method: 'POST', body: {
+      game: rating, rating: $('rate-range').value, liked: $('rate-liked').value, hated: $('rate-hated').value,
+    } });
+    $('rate-dialog').close();
+    await loadLibrary();
+  } catch (err) {
+    $('app-status').textContent = err.message;
+  }
 });
 
 // Library ---------------------------------------------------------------
@@ -217,12 +298,26 @@ async function loadLibrary() {
     thumb(g), 
     h('div', { class: 'body' },
       h('h3', {}, g.name),
-      h('span', { class: 'score' }, `${g.rating}/10`),
+      h('span', { class: 'score' }, Number.isFinite(g.rating) ? `${g.rating}/10` : 'Not rated'),
+      g.source === 'steam'
+        ? h('span', { class: 'tag' }, formatPlaytime(g.playtimeMinutes))
+        : null,
       g.liked && h('p', { class: 'liked' }, '+ ' + g.liked),
       g.hated && h('p', { class: 'hated' }, '− ' + g.hated)),
     h('div', { class: 'actions' },
       h('button', { class: 'ghost', 'aria-label': `Edit ${g.name}`, onclick: () => openRate(g, g) }, 'Edit'),
-      h('button', { class: 'ghost', 'aria-label': `Remove ${g.name}`, onclick: async () => { await api('/library/' + g.id, { method: 'DELETE' }); loadLibrary(); } }, 'Remove')),
+      h('button', {
+        class: 'ghost',
+        'aria-label': `Remove ${g.name}`,
+        onclick: async () => {
+          try {
+            await api('/library/' + encodeURIComponent(String(g.id)), { method: 'DELETE' });
+            await loadLibrary();
+          } catch (err) {
+            $('app-status').textContent = err.message;
+          }
+        },
+      }, 'Remove')),
   )));
 }
 
@@ -398,10 +493,23 @@ async function openGame(id) {
 $('close-dialog').addEventListener('click', () => $('game-dialog').close());
 
 // Boot --------------------------------------------------------------------
+const steamResult = new URLSearchParams(location.search).get('steam');
+if (steamResult) history.replaceState(null, '', location.pathname + location.hash);
+
 try {
   const { user } = await api('/auth/me');
-  if (user) await enterApp(user);
-  else showSignIn();
+  if (user) {
+    await enterApp(user);
+    if (steamResult === 'linked') await syncSteamLibrary();
+    else if (steamResult === 'cancelled') $('steam-status').textContent = 'Steam linking was cancelled.';
+    else if (steamResult === 'expired') $('steam-status').textContent = 'Steam link expired. Please try again.';
+    else if (steamResult === 'already-linked') {
+      $('steam-status').textContent = 'That Steam account is already linked to another Gamehub account.';
+    }
+  } else {
+    showSignIn();
+    if (steamResult) $('auth-status').textContent = 'Steam linking finished, but your Gamehub session expired. Sign in and link again.';
+  }
 } catch (err) {
   showSignIn();
   $('auth-status').textContent = err.message;

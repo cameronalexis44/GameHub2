@@ -40,7 +40,7 @@ test('private APIs require a session and keep account data separate', async () =
     assert.equal(firstRegistration.status, 201);
     const firstCookie = firstRegistration.headers.get('set-cookie').split(';')[0];
     const firstUser = (await firstRegistration.json()).user;
-    assert.match(firstRegistration.headers.get('set-cookie'), /HttpOnly; SameSite=Strict/);
+    assert.match(firstRegistration.headers.get('set-cookie'), /HttpOnly; SameSite=Lax/);
 
     const savedDevices = await fetch(base + '/devices', { headers: { Cookie: firstCookie } });
     assert.deepEqual(await savedDevices.json(), []);
