@@ -1,0 +1,285 @@
+const $ = (id) => document.getElementById(id);
+
+// Tiny safe DOM builder: text is always set via textContent (API data is untrusted).
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (v !== null && v !== undefined) el.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid != null) el.append(kid);
+  return el;
+}
+
+async function api(path, options = {}) {
+  const res = await fetch('/api' + path, {
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    ...options,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  if (res.status === 204) return null;
+  const data = await res.json();
+  if (res.status === 401 && !path.startsWith('/auth/')) showSignIn();
+  if (!res.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+
+const state = { devices: [], library: [], gameType: 'all', user: null };
+const safeUrl = (u) => (/^https?:\/\//i.test(u) ? u : '#');
+const thumb = (g, cls) => h('img', { src: g.image ? safeUrl(g.image) : '', alt: '', loading: 'lazy', class: cls });
+
+let authMode = 'login';
+function setAuthMode(mode) {
+  authMode = mode;
+  const registering = mode === 'register';
+  $('auth-title').textContent = registering ? 'Create your account' : 'Sign in';
+  $('auth-description').textContent = registering
+    ? 'Create a private shelf for your games and ratings.'
+    : 'Sign in to pick up where you left off.';
+  $('auth-submit').textContent = registering ? 'Create account' : 'Sign in';
+  $('auth-password').autocomplete = registering ? 'new-password' : 'current-password';
+  $('auth-password').minLength = registering ? 12 : 1;
+  $('auth-password-hint').hidden = !registering;
+  $('auth-status').textContent = '';
+  $('auth-login').setAttribute('aria-pressed', String(!registering));
+  $('auth-register').setAttribute('aria-pressed', String(registering));
+}
+
+function showSignIn() {
+  state.user = null;
+  $('app-shell').hidden = true;
+  $('account-actions').hidden = true;
+  $('auth-shell').hidden = false;
+  setAuthMode('login');
+  $('auth-email').focus();
+}
+
+async function enterApp(user) {
+  state.user = user;
+  $('auth-shell').hidden = true;
+  $('app-shell').hidden = false;
+  $('account-actions').hidden = false;
+  $('account-email').textContent = user.email;
+  $('account-status').textContent = '';
+  try {
+    await Promise.all([renderDevices(), renderGameTypes(), loadLibrary()]);
+  } catch (err) {
+    $('app-status').textContent = err.message;
+  }
+}
+
+$('auth-login').addEventListener('click', () => setAuthMode('login'));
+$('auth-register').addEventListener('click', () => setAuthMode('register'));
+$('auth-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const submit = $('auth-submit');
+  submit.disabled = true;
+  $('auth-status').textContent = authMode === 'register' ? 'Creating account…' : 'Signing in…';
+  try {
+    const endpoint = authMode === 'register' ? '/auth/register' : '/auth/login';
+    const { user } = await api(endpoint, {
+      method: 'POST',
+      body: { email: $('auth-email').value, password: $('auth-password').value },
+    });
+    await enterApp(user);
+  } catch (err) {
+    $('auth-status').textContent = err.message;
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+$('logout-btn').addEventListener('click', async () => {
+  const button = $('logout-btn');
+  button.disabled = true;
+  $('account-status').textContent = '';
+  try {
+    await api('/auth/logout', { method: 'POST' });
+    showSignIn();
+  } catch (err) {
+    $('account-status').textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+// Devices ---------------------------------------------------------------
+async function renderDevices() {
+  const [platforms, devices] = await Promise.all([api('/platforms'), api('/devices')]);
+  state.devices = devices;
+  const box = $('devices');
+  box.replaceChildren(...platforms.map((p) => {
+    const btn = h('button', {
+      class: 'chip', type: 'button',
+      'aria-pressed': String(state.devices.includes(p.key)),
+      onclick: async () => {
+        try {
+          const next = state.devices.includes(p.key)
+            ? state.devices.filter((d) => d !== p.key)
+            : [...state.devices, p.key];
+          state.devices = await api('/devices', { method: 'PUT', body: { devices: next } });
+          await renderDevices();
+        } catch (err) {
+          $('app-status').textContent = err.message;
+        }
+      },
+    }, p.label);
+    return btn;
+  }));
+}
+
+async function renderGameTypes() {
+  const types = await api('/game-types');
+  const box = $('game-types');
+  box.replaceChildren(...types.map((type) => h('button', {
+    class: 'type-tab',
+    type: 'button',
+    'aria-pressed': String(type.key === state.gameType),
+    onclick: () => {
+      state.gameType = type.key;
+      for (const tab of box.children) {
+        tab.setAttribute('aria-pressed', String(tab.dataset.type === state.gameType));
+      }
+      searchCatalog();
+    },
+    'data-type': type.key,
+  }, type.label)));
+}
+
+// Search & rate ---------------------------------------------------------
+let searchRequest = 0;
+async function searchCatalog() {
+  const requestId = ++searchRequest;
+  const query = $('q').value.trim();
+  const list = $('results');
+  const status = $('search-status');
+  if (!query && state.gameType === 'all') {
+    status.textContent = 'Search for a title or choose a game type to browse.';
+    list.replaceChildren();
+    return;
+  }
+  status.textContent = 'Searching…';
+  list.replaceChildren(h('li', {}, 'Searching…'));
+  try {
+    const params = new URLSearchParams({ type: state.gameType });
+    if (query) params.set('q', query);
+    const games = await api('/games/search?' + params);
+    if (requestId !== searchRequest) return;
+    status.textContent = `${games.length} ${games.length === 1 ? 'game' : 'games'} found.`;
+    list.replaceChildren(...(games.length ? games.map((g) => h('li', {},
+      thumb(g), h('span', { class: 'name' }, g.name),
+      h('button', { 'aria-label': `Add ${g.name} to your library`, onclick: () => openRate(g) }, 'Add'),
+    )) : [h('li', {}, 'No games found.')]));
+  } catch (err) {
+    if (requestId !== searchRequest) return;
+    status.textContent = err.message;
+    list.replaceChildren();
+  }
+}
+
+$('search-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  searchCatalog();
+});
+
+let rating = null;
+function openRate(game, existing = {}) {
+  rating = game;
+  $('rate-title').textContent = game.name;
+  $('rate-range').value = existing.rating ?? 7;
+  $('rate-out').textContent = $('rate-range').value;
+  $('rate-liked').value = existing.liked ?? '';
+  $('rate-hated').value = existing.hated ?? '';
+  $('rate-dialog').showModal();
+}
+$('rate-range').addEventListener('input', (e) => ($('rate-out').textContent = e.target.value));
+$('rate-cancel').addEventListener('click', () => $('rate-dialog').close());
+$('rate-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  await api('/library', { method: 'POST', body: {
+    game: rating, rating: $('rate-range').value, liked: $('rate-liked').value, hated: $('rate-hated').value,
+  } });
+  $('rate-dialog').close();
+  loadLibrary();
+});
+
+// Library ---------------------------------------------------------------
+async function loadLibrary() {
+  state.library = await api('/library');
+  const box = $('library');
+  if (!state.library.length) {
+    box.replaceChildren(h('p', { class: 'muted' }, 'Nothing here yet. Search for a game you own and rate it.'));
+    return;
+  }
+  box.replaceChildren(...state.library.map((g) => h('article', { class: 'card' },
+    thumb(g), 
+    h('div', { class: 'body' },
+      h('h3', {}, g.name),
+      h('span', { class: 'score' }, `${g.rating}/10`),
+      g.liked && h('p', { class: 'liked' }, '+ ' + g.liked),
+      g.hated && h('p', { class: 'hated' }, '− ' + g.hated)),
+    h('div', { class: 'actions' },
+      h('button', { class: 'ghost', 'aria-label': `Edit ${g.name}`, onclick: () => openRate(g, g) }, 'Edit'),
+      h('button', { class: 'ghost', 'aria-label': `Remove ${g.name}`, onclick: async () => { await api('/library/' + g.id, { method: 'DELETE' }); loadLibrary(); } }, 'Remove')),
+  )));
+}
+
+// Recommendations -------------------------------------------------------
+$('recommend-btn').addEventListener('click', async () => {
+  const status = $('rec-status');
+  status.textContent = 'Finding games you might like…';
+  $('recs').replaceChildren();
+  try {
+    const { source, games } = await api('/recommendations');
+    status.textContent = source === 'ai'
+      ? 'Picked by AI from your ratings and notes.'
+      : source === 'mixed'
+        ? 'AI pick plus more games ranked by genre and popularity.'
+        : 'Ranked by genre and popularity. Configure Anthropic or Ollama for AI picks based on your notes.';
+    $('recs').replaceChildren(...games.map((g) => h('article', { class: 'card' },
+      h('img', { src: g.image ? safeUrl(g.image) : '', alt: '', loading: 'lazy' }),
+      h('div', { class: 'body' }, h('h3', {}, g.name), h('p', { class: 'reason' }, g.reason),
+        h('span', { class: 'tag' }, (g.genres || []).join(', '))),
+      h('div', { class: 'actions' }, h('button', { 'aria-label': `View ${g.name}`, onclick: () => openGame(g.id) }, 'View game')),
+    )));
+  } catch (err) { status.textContent = err.message; }
+});
+
+// Game page ---------------------------------------------------------------
+async function openGame(id) {
+  const body = $('game-body');
+  body.replaceChildren(h('p', {}, 'Loading…'));
+  $('game-dialog').showModal();
+  try {
+    const g = await api('/games/' + id);
+    const money = (n) => '$' + n.toFixed(2);
+    body.replaceChildren(
+      g.image && h('img', { class: 'hero', src: safeUrl(g.image), alt: '' }),
+      h('h2', { id: 'game-title' }, g.name),
+      h('p', { class: 'tag' }, [g.released, (g.genres || []).join(', ')].filter(Boolean).join(' · ')),
+      h('p', {}, g.description),
+      g.pcPrice && h('div', {},
+        h('h3', {}, 'Cheapest on PC'),
+        ...g.pcPrice.deals.map((d, i) => h('div', { class: 'deal' + (i === 0 ? ' best' : '') },
+          h('span', {}, `${d.store}${d.savings ? ` (${d.savings}% off)` : ''}`),
+          h('a', { href: safeUrl(d.url), target: '_blank', rel: 'noopener noreferrer' }, money(d.price)))),
+        g.pcPrice.cheapestEver && h('p', { class: 'tag' }, `Lowest price ever recorded: ${money(g.pcPrice.cheapestEver)}`)),
+      g.buyLinks.length > 0 && h('div', {}, h('h3', {}, 'Buy it'),
+        h('div', { class: 'links' }, g.buyLinks.map((l) =>
+          h('a', { href: safeUrl(l.url), target: '_blank', rel: 'noopener noreferrer' }, l.store)))),
+    );
+  } catch (err) { body.replaceChildren(h('p', {}, err.message)); }
+}
+$('close-dialog').addEventListener('click', () => $('game-dialog').close());
+
+// Boot --------------------------------------------------------------------
+try {
+  const { user } = await api('/auth/me');
+  if (user) await enterApp(user);
+  else showSignIn();
+} catch (err) {
+  showSignIn();
+  $('auth-status').textContent = err.message;
+}

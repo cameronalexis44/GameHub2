@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gamehub</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <header class="top">
+    <div class="top-inner">
+      <div>
+        <p class="eyebrow"><span class="brand-sigil" aria-hidden="true"></span>Your personal game shelf</p>
+        <h1>Gamehub<span class="brand-period">.</span></h1>
+        <p class="intro">Your library, your ratings, your next game.</p>
+      </div>
+      <div class="top-actions">
+        <p class="top-note"><span class="status-dot" aria-hidden="true"></span>A quieter way to find your next favorite</p>
+        <div id="account-actions" class="account-actions" hidden>
+          <span id="account-email"></span>
+          <span id="account-status" role="status" aria-live="polite"></span>
+          <button id="logout-btn" class="ghost" type="button">Sign out</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section id="auth-shell" class="auth-shell">
+      <p class="eyebrow">Your own game shelf</p>
+      <h2 id="auth-title">Sign in</h2>
+      <p id="auth-description" class="muted">Sign in to pick up where you left off.</p>
+      <div class="auth-tabs" role="group" aria-label="Account options">
+        <button id="auth-login" class="auth-tab" type="button" aria-pressed="true">Sign in</button>
+        <button id="auth-register" class="auth-tab" type="button" aria-pressed="false">Create account</button>
+      </div>
+      <form id="auth-form">
+        <label for="auth-email">Email address</label>
+        <input id="auth-email" type="email" name="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" required>
+        <label for="auth-password">Password</label>
+        <input id="auth-password" type="password" name="password" autocomplete="current-password" aria-describedby="auth-password-hint" required>
+        <p id="auth-password-hint" class="muted" hidden>Use 12 to 128 characters. A longer passphrase is easier to remember.</p>
+        <button id="auth-submit" type="submit">Sign in</button>
+        <p id="auth-status" class="muted" role="status" aria-live="polite"></p>
+      </form>
+    </section>
+
+    <div id="app-shell" class="layout" hidden>
+      <aside>
+        <section>
+          <p class="eyebrow">Your setup</p>
+          <h2>Where do you play?</h2>
+          <div id="devices" class="chips"></div>
+        </section>
+        <section>
+          <p class="eyebrow">Build your collection</p>
+          <h2>Add a game you own</h2>
+          <div class="type-picker">
+            <p class="type-label">Browse by type</p>
+            <div id="game-types" class="type-tabs" role="group" aria-label="Choose a game type"></div>
+          </div>
+          <form id="search-form" class="row">
+            <input id="q" type="search" placeholder="Search by title" aria-label="Game title">
+            <button type="submit">Search</button>
+          </form>
+          <p id="search-status" class="muted" role="status" aria-live="polite"></p>
+          <ul id="results" class="list"></ul>
+        </section>
+      </aside>
+
+      <div class="content">
+        <p id="app-status" class="muted" role="status" aria-live="polite"></p>
+        <section>
+          <p class="eyebrow">The games you know</p>
+          <h2>Your library</h2>
+          <div id="library" class="grid"></div>
+        </section>
+        <section>
+          <div class="row between">
+            <div>
+              <p class="eyebrow">Your next session</p>
+              <h2>Suggested for you</h2>
+            </div>
+            <button id="recommend-btn">Get suggestions</button>
+          </div>
+          <p id="rec-status" class="muted" role="status" aria-live="polite"></p>
+          <div id="recs" class="grid"></div>
+        </section>
+      </div>
+    </main>
+
+  <dialog id="game-dialog" aria-label="Game details">
+    <button class="close" id="close-dialog" aria-label="Close game details">&times;</button>
+    <div id="game-body"></div>
+  </dialog>
+
+  <dialog id="rate-dialog" aria-labelledby="rate-title">
+    <form id="rate-form">
+      <h3 id="rate-title"></h3>
+      <label>Your rating: <output id="rate-out">7</output>/10
+        <input id="rate-range" type="range" min="1" max="10" value="7">
+      </label>
+      <label>What did you like?
+        <textarea id="rate-liked" rows="2" maxlength="500" placeholder="Tight combat, great soundtrack…"></textarea>
+      </label>
+      <label>What did you hate?
+        <textarea id="rate-hated" rows="2" maxlength="500" placeholder="Too much grinding, weak ending…"></textarea>
+      </label>
+      <div class="row end">
+        <button type="button" class="ghost" id="rate-cancel">Cancel</button>
+        <button>Save to library</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js" type="module"></script>
+</body>
+</html>

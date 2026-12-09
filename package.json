@@ -1,0 +1,24 @@
+{
+  "name": "gamehub",
+  "version": "0.1.0",
+  "description": "Track the games you own, rate them, get AI recommendations, and find the cheapest PC price.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18.18"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.40.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-rate-limit": "^8.7.5",
+    "helmet": "^8.3.1",
+    "pg": "^8.23.1"
+  },
+  "license": "MIT"
+}
