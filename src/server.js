@@ -15,7 +15,13 @@ app.use(helmet({
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
-      imgSrc: ["'self'", 'data:', 'https://media.rawg.io', 'https://media.steampowered.com'],
+      imgSrc: [
+        "'self'",
+        'data:',
+        'https://media.rawg.io',
+        'https://media.steampowered.com',
+        'https://shared.akamai.steamstatic.com',
+      ],
       objectSrc: ["'none'"],
       baseUri: ["'self'"],
       formAction: ["'self'"],
