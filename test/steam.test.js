@@ -10,11 +10,15 @@ test('Steam linking imports, rates, removes, and keeps removed games excluded on
   const previousFile = process.env.DATA_FILE;
   const previousSteamKey = process.env.STEAM_API_KEY;
   const previousAppUrl = process.env.APP_URL;
+  const previousResendKey = process.env.RESEND_API_KEY;
+  const previousEmailFrom = process.env.EMAIL_FROM;
   const previousFetch = globalThis.fetch;
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'gamehub-steam-'));
   process.env.DATA_FILE = path.join(directory, 'db.json');
   process.env.STEAM_API_KEY = 'test-steam-key';
   process.env.APP_URL = 'https://gamehub.example';
+  process.env.RESEND_API_KEY = 'test-resend-key';
+  process.env.EMAIL_FROM = 'Gamehub <test@example.com>';
 
   const app = express();
   app.use(express.json());
@@ -24,9 +28,16 @@ test('Steam linking imports, rates, removes, and keeps removed games excluded on
   await new Promise((resolve) => server.once('listening', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const base = `${origin}/api`;
+  const outbox = [];
   let syncCount = 0;
   globalThis.fetch = async (input, options) => {
     const url = new URL(input);
+    if (url.hostname === 'api.resend.com') {
+      outbox.push(JSON.parse(options.body));
+      return new Response(JSON.stringify({ id: `email-${outbox.length}` }), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     if (url.hostname === 'steamcommunity.com') {
       return new Response('is_valid:true\n');
     }
@@ -67,7 +78,19 @@ test('Steam linking imports, rates, removes, and keeps removed games excluded on
       body: { email: 'steam-test@example.com', password: 'a memorable passphrase' },
     });
     assert.equal(registration.status, 201);
-    const cookie = registration.headers.get('set-cookie').split(';')[0];
+    const verificationToken = new URL(outbox[0].text.match(/https?:\/\/\S+/)[0])
+      .searchParams.get('token');
+    const verification = await request(
+      `/auth/verify?token=${encodeURIComponent(verificationToken)}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(verification.status, 302);
+    const login = await request('/auth/login', {
+      method: 'POST',
+      body: { email: 'steam-test@example.com', password: 'a memorable passphrase' },
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get('set-cookie').split(';')[0];
 
     const link = await request('/steam/link', { headers: { Cookie: cookie }, redirect: 'manual' });
     assert.equal(link.status, 302);
@@ -145,6 +168,10 @@ test('Steam linking imports, rates, removes, and keeps removed games excluded on
     else process.env.STEAM_API_KEY = previousSteamKey;
     if (previousAppUrl === undefined) delete process.env.APP_URL;
     else process.env.APP_URL = previousAppUrl;
+    if (previousResendKey === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = previousResendKey;
+    if (previousEmailFrom === undefined) delete process.env.EMAIL_FROM;
+    else process.env.EMAIL_FROM = previousEmailFrom;
     globalThis.fetch = previousFetch;
     await fs.rm(directory, { recursive: true, force: true });
   }

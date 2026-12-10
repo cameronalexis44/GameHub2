@@ -10,17 +10,34 @@ import { loadUserData } from '../src/services/store.js';
 test('private APIs require a session and keep account data separate', async () => {
   const previousFile = process.env.DATA_FILE;
   const previousRawgKey = process.env.RAWG_API_KEY;
+  const previousResendKey = process.env.RESEND_API_KEY;
+  const previousEmailFrom = process.env.EMAIL_FROM;
+  const previousAppUrl = process.env.APP_URL;
   const previousFetch = globalThis.fetch;
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'gamehub-routes-'));
   process.env.DATA_FILE = path.join(directory, 'db.json');
   process.env.RAWG_API_KEY = '';
+  process.env.RESEND_API_KEY = 'test-resend-key';
+  process.env.EMAIL_FROM = 'Gamehub <test@example.com>';
   const app = express();
   app.use(express.json());
   app.use('/api', routes);
   app.use((err, _req, res, _next) => res.status(err.status || 500).json({ error: err.message }));
   const server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
-  const base = `http://127.0.0.1:${server.address().port}/api`;
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const base = `${origin}/api`;
+  process.env.APP_URL = origin;
+  const outbox = [];
+  globalThis.fetch = async (input, options) => {
+    if (new URL(input).hostname === 'api.resend.com') {
+      outbox.push(JSON.parse(options.body));
+      return new Response(JSON.stringify({ id: `email-${outbox.length}` }), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return previousFetch(input, options);
+  };
   const post = (route, body, cookie) => fetch(base + route, {
     method: 'POST',
     headers: {
@@ -38,9 +55,25 @@ test('private APIs require a session and keep account data separate', async () =
       password: 'a memorable passphrase',
     });
     assert.equal(firstRegistration.status, 201);
-    const firstCookie = firstRegistration.headers.get('set-cookie').split(';')[0];
-    const firstUser = (await firstRegistration.json()).user;
-    assert.match(firstRegistration.headers.get('set-cookie'), /HttpOnly; SameSite=Lax/);
+    assert.equal((await post('/auth/login', {
+      email: 'first@example.com',
+      password: 'a memorable passphrase',
+    })).status, 403);
+    const firstVerificationToken = new URL(outbox[0].text.match(/https?:\/\/\S+/)[0])
+      .searchParams.get('token');
+    const firstVerification = await fetch(
+      `${base}/auth/verify?token=${encodeURIComponent(firstVerificationToken)}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(firstVerification.status, 302);
+    const firstLogin = await post('/auth/login', {
+      email: 'first@example.com',
+      password: 'a memorable passphrase',
+    });
+    assert.equal(firstLogin.status, 200);
+    const firstCookie = firstLogin.headers.get('set-cookie').split(';')[0];
+    const firstUser = (await firstLogin.json()).user;
+    assert.match(firstLogin.headers.get('set-cookie'), /HttpOnly; SameSite=Lax/);
 
     const savedDevices = await fetch(base + '/devices', { headers: { Cookie: firstCookie } });
     assert.deepEqual(await savedDevices.json(), []);
@@ -90,8 +123,20 @@ test('private APIs require a session and keep account data separate', async () =
       email: 'second@example.com',
       password: 'another memorable passphrase',
     });
-    const secondCookie = secondRegistration.headers.get('set-cookie').split(';')[0];
-    const secondUser = (await secondRegistration.json()).user;
+    assert.equal(secondRegistration.status, 201);
+    const secondVerificationToken = new URL(outbox[1].text.match(/https?:\/\/\S+/)[0])
+      .searchParams.get('token');
+    const secondVerification = await fetch(
+      `${base}/auth/verify?token=${encodeURIComponent(secondVerificationToken)}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(secondVerification.status, 302);
+    const secondLogin = await post('/auth/login', {
+      email: 'second@example.com',
+      password: 'another memorable passphrase',
+    });
+    const secondCookie = secondLogin.headers.get('set-cookie').split(';')[0];
+    const secondUser = (await secondLogin.json()).user;
     const secondLibrary = await fetch(base + '/library', {
       headers: { Cookie: secondCookie },
     });
@@ -188,6 +233,12 @@ test('private APIs require a session and keep account data separate', async () =
     else process.env.DATA_FILE = previousFile;
     if (previousRawgKey === undefined) delete process.env.RAWG_API_KEY;
     else process.env.RAWG_API_KEY = previousRawgKey;
+    if (previousResendKey === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = previousResendKey;
+    if (previousEmailFrom === undefined) delete process.env.EMAIL_FROM;
+    else process.env.EMAIL_FROM = previousEmailFrom;
+    if (previousAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = previousAppUrl;
     globalThis.fetch = previousFetch;
     await fs.rm(directory, { recursive: true, force: true });
   }

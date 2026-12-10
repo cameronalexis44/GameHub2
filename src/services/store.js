@@ -18,6 +18,7 @@ const emptyStore = () => ({
   authFailures: {},
   steamAccounts: {},
   steamLinkStates: {},
+  authTokens: {},
 });
 
 function normalizeUserData(data = {}) {
@@ -60,6 +61,7 @@ function parseLocalStore(text) {
     authFailures: parsed.authFailures || {},
     steamAccounts: parsed.steamAccounts || {},
     steamLinkStates: parsed.steamLinkStates || {},
+    authTokens: parsed.authTokens || {},
     legacyData: parsed.legacyData || legacyData,
   };
   delete db.devices;
@@ -111,6 +113,12 @@ export async function initializeStore() {
       id TEXT PRIMARY KEY,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
+      email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      totp_secret TEXT,
+      totp_pending_secret TEXT,
+      totp_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      totp_last_counter BIGINT,
+      recovery_code_hashes JSONB NOT NULL DEFAULT '[]'::jsonb,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE TABLE IF NOT EXISTS gamehub_sessions (
@@ -138,6 +146,16 @@ export async function initializeStore() {
     );
     CREATE INDEX IF NOT EXISTS gamehub_steam_link_states_expiry_idx
       ON gamehub_steam_link_states (expires_at);
+    CREATE TABLE IF NOT EXISTS gamehub_auth_tokens (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES gamehub_users(id) ON DELETE CASCADE,
+      purpose TEXT NOT NULL,
+      expires_at BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS gamehub_auth_tokens_expiry_idx
+      ON gamehub_auth_tokens (expires_at);
+    CREATE INDEX IF NOT EXISTS gamehub_auth_tokens_user_idx
+      ON gamehub_auth_tokens (user_id, purpose);
     CREATE TABLE IF NOT EXISTS gamehub_user_data (
       user_id TEXT PRIMARY KEY REFERENCES gamehub_users(id) ON DELETE CASCADE,
       devices JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -146,6 +164,15 @@ export async function initializeStore() {
       rejected JSONB NOT NULL DEFAULT '[]'::jsonb,
       ignored_steam_apps JSONB NOT NULL DEFAULT '[]'::jsonb
     );
+  `);
+  await db.query(`
+    ALTER TABLE gamehub_users
+      ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS totp_secret TEXT,
+      ADD COLUMN IF NOT EXISTS totp_pending_secret TEXT,
+      ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS totp_last_counter BIGINT,
+      ADD COLUMN IF NOT EXISTS recovery_code_hashes JSONB NOT NULL DEFAULT '[]'::jsonb
   `);
   await db.query(`
     ALTER TABLE gamehub_user_data
@@ -158,25 +185,51 @@ export async function initializeStore() {
     Date.now() - AUTH_FAILURE_WINDOW_MS,
   ]);
   await db.query('DELETE FROM gamehub_steam_link_states WHERE expires_at <= $1', [Date.now()]);
+  await db.query('DELETE FROM gamehub_auth_tokens WHERE expires_at <= $1', [Date.now()]);
 }
 
 export async function findUserByEmail(email) {
   const db = getPool();
   if (db) {
     const result = await db.query(
-      'SELECT id, email, password_hash FROM gamehub_users WHERE email = $1',
+      `SELECT id, email, password_hash AS "passwordHash",
+        email_verified AS "emailVerified",
+        totp_secret AS "totpSecret", totp_pending_secret AS "pendingTotpSecret",
+        totp_enabled AS "totpEnabled", totp_last_counter AS "totpLastCounter",
+        recovery_code_hashes AS "recoveryCodeHashes"
+       FROM gamehub_users WHERE email = $1`,
       [email],
     );
-    return result.rows[0] || null;
+    return result.rows[0] ? normalizeUserSecurity(result.rows[0]) : null;
   }
-  return localRead((store) => store.users.find((user) => user.email === email) || null);
+  return localRead((store) => {
+    const user = store.users.find((item) => item.email === email);
+    return user ? normalizeUserSecurity(user) : null;
+  });
+}
+
+function normalizeUserSecurity(user) {
+  return {
+    ...user,
+    emailVerified: Boolean(user.emailVerified ?? user.email_verified),
+    totpSecret: user.totpSecret ?? user.totp_secret ?? null,
+    pendingTotpSecret: user.pendingTotpSecret ?? user.totp_pending_secret ?? null,
+    totpEnabled: Boolean(user.totpEnabled ?? user.totp_enabled),
+    totpLastCounter: user.totpLastCounter == null && user.totp_last_counter == null
+      ? null
+      : Number(user.totpLastCounter ?? user.totp_last_counter),
+    recoveryCodeHashes: Array.isArray(user.recoveryCodeHashes ?? user.recovery_code_hashes)
+      ? (user.recoveryCodeHashes ?? user.recovery_code_hashes)
+      : [],
+  };
 }
 
 export async function createUser(user) {
   const db = getPool();
   if (db) {
     await db.query(
-      'INSERT INTO gamehub_users (id, email, password_hash) VALUES ($1, $2, $3)',
+      `INSERT INTO gamehub_users (id, email, password_hash, email_verified)
+       VALUES ($1, $2, $3, FALSE)`,
       [user.id, user.email, user.passwordHash],
     );
     return { id: user.id, email: user.email };
@@ -191,12 +244,312 @@ export async function createUser(user) {
       id: user.id,
       email: user.email,
       passwordHash: user.passwordHash,
+      emailVerified: false,
+      totpSecret: null,
+      pendingTotpSecret: null,
+      totpEnabled: false,
+      totpLastCounter: null,
+      recoveryCodeHashes: [],
     });
     if (store.users.length === 1 && store.legacyData) {
       store.accounts[user.id] = store.legacyData;
       delete store.legacyData;
     }
     return { id: user.id, email: user.email };
+  });
+}
+
+export async function setEmailVerified(userId, verified = true) {
+  const db = getPool();
+  if (db) {
+    await db.query('UPDATE gamehub_users SET email_verified = $2 WHERE id = $1', [
+      userId,
+      verified,
+    ]);
+    return;
+  }
+  await localMutation((store) => {
+    const user = store.users.find((item) => item.id === userId);
+    if (user) user.emailVerified = verified;
+  });
+}
+
+export async function verifyUserEmail(userId) {
+  const db = getPool();
+  if (db) {
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('UPDATE gamehub_users SET email_verified = TRUE WHERE id = $1', [userId]);
+      await client.query('DELETE FROM gamehub_sessions WHERE user_id = $1', [userId]);
+      await client.query(
+        'DELETE FROM gamehub_auth_tokens WHERE user_id = $1 AND purpose = $2',
+        [userId, 'email_verification'],
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+    return;
+  }
+  await localMutation((store) => {
+    const user = store.users.find((item) => item.id === userId);
+    if (user) user.emailVerified = true;
+    store.sessions = store.sessions.filter((session) => session.userId !== userId);
+    for (const [hash, token] of Object.entries(store.authTokens)) {
+      if (token.userId === userId && token.purpose === 'email_verification') {
+        delete store.authTokens[hash];
+      }
+    }
+  });
+}
+
+export async function createAuthToken(tokenHash, userId, purpose, expiresAt) {
+  const db = getPool();
+  if (db) {
+    await db.query('DELETE FROM gamehub_auth_tokens WHERE expires_at <= $1', [Date.now()]);
+    await db.query(
+      'INSERT INTO gamehub_auth_tokens (token_hash, user_id, purpose, expires_at) VALUES ($1, $2, $3, $4)',
+      [tokenHash, userId, purpose, expiresAt],
+    );
+    return;
+  }
+  await localMutation((store) => {
+    for (const [hash, token] of Object.entries(store.authTokens)) {
+      if (token.expiresAt <= Date.now()) delete store.authTokens[hash];
+    }
+    store.authTokens[tokenHash] = { userId, purpose, expiresAt };
+  });
+}
+
+export async function deleteAuthTokens(userId, purpose) {
+  const db = getPool();
+  if (db) {
+    await db.query(
+      'DELETE FROM gamehub_auth_tokens WHERE user_id = $1 AND purpose = $2',
+      [userId, purpose],
+    );
+    return;
+  }
+  await localMutation((store) => {
+    for (const [hash, token] of Object.entries(store.authTokens)) {
+      if (token.userId === userId && token.purpose === purpose) delete store.authTokens[hash];
+    }
+  });
+}
+
+export async function findAuthToken(tokenHash, purpose, now) {
+  const db = getPool();
+  if (db) {
+    const result = await db.query(
+      `SELECT user_id FROM gamehub_auth_tokens
+       WHERE token_hash = $1 AND purpose = $2 AND expires_at > $3`,
+      [tokenHash, purpose, now],
+    );
+    return result.rows[0]?.user_id || null;
+  }
+  return localRead((store) => {
+    const token = store.authTokens[tokenHash];
+    return token?.purpose === purpose && token.expiresAt > now ? token.userId : null;
+  });
+}
+
+export async function getUserSecurity(userId) {
+  const db = getPool();
+  if (db) {
+    const result = await db.query(
+      `SELECT id, email, password_hash AS "passwordHash",
+        email_verified AS "emailVerified",
+        totp_secret AS "totpSecret", totp_pending_secret AS "pendingTotpSecret",
+        totp_enabled AS "totpEnabled", totp_last_counter AS "totpLastCounter",
+        recovery_code_hashes AS "recoveryCodeHashes"
+       FROM gamehub_users WHERE id = $1`,
+      [userId],
+    );
+    return result.rows[0] ? normalizeUserSecurity(result.rows[0]) : null;
+  }
+  return localRead((store) => {
+    const user = store.users.find((item) => item.id === userId);
+    return user ? normalizeUserSecurity(user) : null;
+  });
+}
+
+export async function savePendingTotpSecret(userId, encryptedSecret) {
+  const db = getPool();
+  if (db) {
+    await db.query(
+      'UPDATE gamehub_users SET totp_pending_secret = $2 WHERE id = $1',
+      [userId, encryptedSecret],
+    );
+    return;
+  }
+  await localMutation((store) => {
+    const user = store.users.find((item) => item.id === userId);
+    if (user) user.pendingTotpSecret = encryptedSecret;
+  });
+}
+
+export async function enableTotp(userId, encryptedSecret, recoveryCodeHashes, lastCounter) {
+  const db = getPool();
+  if (db) {
+    await db.query(`
+      UPDATE gamehub_users
+      SET totp_secret = $2, totp_pending_secret = NULL,
+        totp_enabled = TRUE, recovery_code_hashes = $3::jsonb,
+        totp_last_counter = $4
+      WHERE id = $1
+    `, [userId, encryptedSecret, JSON.stringify(recoveryCodeHashes), lastCounter]);
+    return;
+  }
+  await localMutation((store) => {
+    const user = store.users.find((item) => item.id === userId);
+    if (user) {
+      user.totpSecret = encryptedSecret;
+      user.pendingTotpSecret = null;
+      user.totpEnabled = true;
+      user.totpLastCounter = lastCounter;
+      user.recoveryCodeHashes = recoveryCodeHashes;
+    }
+  });
+}
+
+export async function consumeTotpCounter(userId, counter) {
+  const db = getPool();
+  if (db) {
+    const result = await db.query(`
+      UPDATE gamehub_users
+      SET totp_last_counter = $2
+      WHERE id = $1 AND totp_enabled = TRUE
+        AND (totp_last_counter IS NULL OR totp_last_counter < $2)
+      RETURNING id
+    `, [userId, counter]);
+    return result.rowCount === 1;
+  }
+  return localMutation((store) => {
+    const user = store.users.find((item) => item.id === userId);
+    if (!user || !user.totpEnabled || (user.totpLastCounter ?? -1) >= counter) return false;
+    user.totpLastCounter = counter;
+    return true;
+  });
+}
+
+export async function consumeRecoveryCodeHash(userId, recoveryCodeHash) {
+  const db = getPool();
+  if (db) {
+    const result = await db.query(`
+      UPDATE gamehub_users
+      SET recovery_code_hashes = COALESCE((
+        SELECT jsonb_agg(codes.code)
+        FROM jsonb_array_elements_text(recovery_code_hashes) AS codes(code)
+        WHERE code <> $2
+      ), '[]'::jsonb)
+      WHERE id = $1 AND recovery_code_hashes ? $2
+      RETURNING id
+    `, [userId, recoveryCodeHash]);
+    return result.rowCount === 1;
+  }
+  return localMutation((store) => {
+    const user = store.users.find((item) => item.id === userId);
+    if (!user || !user.recoveryCodeHashes?.includes(recoveryCodeHash)) return false;
+    user.recoveryCodeHashes = user.recoveryCodeHashes.filter((hash) => hash !== recoveryCodeHash);
+    return true;
+  });
+}
+
+export async function disableTotp(userId) {
+  const db = getPool();
+  if (db) {
+    await db.query(`
+      UPDATE gamehub_users
+      SET totp_secret = NULL, totp_pending_secret = NULL,
+        totp_enabled = FALSE, totp_last_counter = NULL,
+        recovery_code_hashes = '[]'::jsonb
+      WHERE id = $1
+    `, [userId]);
+    return;
+  }
+  await localMutation((store) => {
+    const user = store.users.find((item) => item.id === userId);
+    if (user) {
+      user.totpSecret = null;
+      user.pendingTotpSecret = null;
+      user.totpEnabled = false;
+      user.totpLastCounter = null;
+      user.recoveryCodeHashes = [];
+    }
+  });
+}
+
+export async function updatePasswordHash(userId, passwordHash) {
+  const db = getPool();
+  if (db) {
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('UPDATE gamehub_users SET password_hash = $2 WHERE id = $1', [
+        userId,
+        passwordHash,
+      ]);
+      await client.query('DELETE FROM gamehub_sessions WHERE user_id = $1', [userId]);
+      await client.query('DELETE FROM gamehub_auth_tokens WHERE user_id = $1', [userId]);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+    return;
+  }
+  await localMutation((store) => {
+    const user = store.users.find((item) => item.id === userId);
+    if (user) user.passwordHash = passwordHash;
+    store.sessions = store.sessions.filter((session) => session.userId !== userId);
+    for (const [hash, token] of Object.entries(store.authTokens)) {
+      if (token.userId === userId) delete store.authTokens[hash];
+    }
+  });
+}
+
+export async function deleteUserAccount(userId) {
+  const db = getPool();
+  if (db) {
+    await db.query('DELETE FROM gamehub_users WHERE id = $1', [userId]);
+    return;
+  }
+  await localMutation((store) => {
+    store.users = store.users.filter((user) => user.id !== userId);
+    store.sessions = store.sessions.filter((session) => session.userId !== userId);
+    delete store.accounts[userId];
+    delete store.steamAccounts[userId];
+    for (const [hash, token] of Object.entries(store.authTokens)) {
+      if (token.userId === userId) delete store.authTokens[hash];
+    }
+    for (const [hash, state] of Object.entries(store.steamLinkStates)) {
+      if (state.userId === userId) delete store.steamLinkStates[hash];
+    }
+  });
+}
+
+export async function consumeAuthToken(tokenHash, purpose, now) {
+  const db = getPool();
+  if (db) {
+    const result = await db.query(
+      `DELETE FROM gamehub_auth_tokens
+       WHERE token_hash = $1 AND purpose = $2 AND expires_at > $3
+       RETURNING user_id`,
+      [tokenHash, purpose, now],
+    );
+    return result.rows[0]?.user_id || null;
+  }
+  return localMutation((store) => {
+    const token = store.authTokens[tokenHash];
+    if (token?.purpose !== purpose || token.expiresAt <= now) return null;
+    delete store.authTokens[tokenHash];
+    return token.userId;
   });
 }
 
@@ -219,7 +572,8 @@ export async function findSessionUser(tokenHash) {
   const db = getPool();
   if (db) {
     const result = await db.query(`
-      SELECT users.id, users.email
+      SELECT users.id, users.email, users.email_verified AS "emailVerified",
+        users.totp_enabled AS "totpEnabled"
       FROM gamehub_sessions AS sessions
       JOIN gamehub_users AS users ON users.id = sessions.user_id
       WHERE sessions.token_hash = $1 AND sessions.expires_at > $2
@@ -232,7 +586,12 @@ export async function findSessionUser(tokenHash) {
     );
     if (!session) return null;
     const user = store.users.find((item) => item.id === session.userId);
-    return user ? { id: user.id, email: user.email } : null;
+    return user ? {
+      id: user.id,
+      email: user.email,
+      emailVerified: Boolean(user.emailVerified ?? user.email_verified),
+      totpEnabled: Boolean(user.totpEnabled ?? user.totp_enabled),
+    } : null;
   });
 }
 

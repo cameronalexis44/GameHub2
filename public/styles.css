@@ -124,6 +124,40 @@ button, input, textarea { font: inherit; color: inherit; }
 #auth-form input:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px rgba(194, 168, 121, .12); }
 #auth-form button[type=submit] { margin-top: .65rem; }
 #auth-password-hint, #auth-status { margin: .25rem 0 0; font-size: .8rem; }
+.auth-help-actions { display: flex; justify-content: space-between; gap: .5rem; margin-top: .8rem; }
+.auth-help-actions button { padding: .35rem .45rem; font-size: .78rem; }
+.auth-panel { margin-top: 1rem; padding: 1rem; }
+.auth-panel h3 { margin: 0 0 .65rem; font-size: 1rem; }
+.auth-panel form, .security-controls form { display: grid; gap: .45rem; }
+.auth-panel label, .security-controls label { margin-top: .35rem; font-size: .87rem; font-weight: 600; }
+.auth-panel input, .security-controls input {
+  width: 100%;
+  min-width: 0;
+  padding: .65rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #131a1b;
+}
+.auth-panel input:focus, .security-controls input:focus {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(194, 168, 121, .12);
+}
+.auth-panel p, .security-controls p { font-size: .82rem; }
+.security-controls { margin-top: .8rem; }
+.security-controls > button, .security-controls > div { margin-bottom: .85rem; }
+.security-controls h3 { margin: .5rem 0; font-size: .95rem; }
+#account-security-details > summary { cursor: pointer; font-weight: 650; }
+#two-factor-secret, #two-factor-uri, #recovery-codes {
+  display: block;
+  overflow-wrap: anywhere;
+  margin: .35rem 0;
+  padding: .6rem;
+  background: #131a1b;
+}
+#recovery-codes { white-space: pre-wrap; }
+button.danger { background: #9c625d; color: #fff; }
+button.danger:hover { background: var(--rose); }
 
 .layout {
   display: grid;

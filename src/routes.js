@@ -4,30 +4,59 @@ import { rateLimit } from 'express-rate-limit';
 import { PLATFORMS, platformIds } from './platforms.js';
 import {
   consumeSteamLinkState,
+  consumeRecoveryCodeHash,
+  consumeTotpCounter,
+  deleteAuthTokens,
+  deleteUserAccount,
   clearAuthFailures,
   createSteamLinkState,
+  enableTotp,
+  findUserByEmail,
+  getUserSecurity,
   getSteamAccount,
   getAuthFailureState,
   linkSteamAccount,
   loadUserData,
   recordAuthFailure,
+  savePendingTotpSecret,
   saveUserData,
+  verifyUserEmail,
+  disableTotp,
   unlinkSteamAccount,
 } from './services/store.js';
 import {
   authFailureKey,
+  changeUserPassword,
+  clearTwoFactorChallengeCookie,
   clearSessionCookie,
+  consumeAuthTokenUser,
   createLoginSession,
   destroyRequestSession,
+  findAuthTokenUser,
   getRequestUser,
+  issueAuthToken,
   loginAccount,
   registerAccount,
+  readTwoFactorChallengeCookie,
   requireAuth,
+  setTwoFactorChallengeCookie,
   setSessionCookie,
+  verifyUserPassword,
 } from './services/auth.js';
 import { GAME_TYPES, searchGames, popularGames, gameDetails } from './services/rawg.js';
 import { findBestPrice } from './services/prices.js';
 import { recommend } from './services/recommend.js';
+import { requireEmailConfiguration, sendEmail } from './services/email.js';
+import {
+  createRecoveryCodes,
+  decryptTotpSecret,
+  encryptTotpSecret,
+  generateTotpSecret,
+  findTotpCounter,
+  hashRecoveryCode,
+  matchesRecoveryCode,
+  totpProvisioningUri,
+} from './services/mfa.js';
 import { fetchOwnedSteamGames, STEAM_OPENID_ENDPOINT, verifySteamOpenId } from './services/steam.js';
 import { httpError, clamp } from './util.js';
 
@@ -37,6 +66,12 @@ const AUTH_FAILURE_WINDOW_MS = 15 * 60 * 1000;
 const ACCOUNT_LOGIN_FAILURE_LIMIT = 5;
 const IP_LOGIN_FAILURE_LIMIT = 75;
 const STEAM_LINK_STATE_TTL_MS = 10 * 60 * 1000;
+const EMAIL_VERIFICATION_TTL_MS = 24 * 60 * 60 * 1000;
+const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000;
+const TWO_FACTOR_CHALLENGE_TTL_MS = 10 * 60 * 1000;
+const EMAIL_VERIFICATION_PURPOSE = 'email_verification';
+const PASSWORD_RESET_PURPOSE = 'password_reset';
+const TWO_FACTOR_CHALLENGE_PURPOSE = 'two_factor_challenge';
 const registrationIpLimiter = rateLimit({
   windowMs: AUTH_FAILURE_WINDOW_MS,
   limit: IP_LOGIN_FAILURE_LIMIT,
@@ -51,6 +86,53 @@ const catalogLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
+const emailActionLimiter = rateLimit({
+  windowMs: AUTH_FAILURE_WINDOW_MS,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many email requests. Please wait and try again.' },
+});
+const twoFactorLimiter = rateLimit({
+  windowMs: AUTH_FAILURE_WINDOW_MS,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many verification attempts. Please wait and try again.' },
+});
+
+function normalizedEmailOrNull(value) {
+  const email = String(value || '').trim().toLowerCase();
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+}
+
+async function sendAccountEmail(req, user, purpose) {
+  const verification = purpose === EMAIL_VERIFICATION_PURPOSE;
+  const tokenPurpose = verification ? EMAIL_VERIFICATION_PURPOSE : PASSWORD_RESET_PURPOSE;
+  const tokenTtl = verification ? EMAIL_VERIFICATION_TTL_MS : PASSWORD_RESET_TTL_MS;
+  const endpoint = verification ? '/api/auth/verify' : '/api/auth/password-reset';
+  await deleteAuthTokens(user.id, tokenPurpose);
+  const token = await issueAuthToken(user.id, tokenPurpose, tokenTtl);
+  const actionUrl = new URL(endpoint, getApplicationUrl(req));
+  actionUrl.searchParams.set('token', token);
+  const linkLabel = verification ? 'Verify email address' : 'Reset password';
+  await sendEmail({
+    to: user.email,
+    subject: verification ? 'Verify your Gamehub email' : 'Reset your Gamehub password',
+    text: `${linkLabel}: ${actionUrl.toString()}\n\nIf you did not request this, you can ignore this email.`,
+    html: `<p><a href="${actionUrl.toString()}">${linkLabel}</a></p><p>If you did not request this, you can ignore this email.</p>`,
+  });
+}
+
+async function consumeSecondFactor(user, code) {
+  if (!user?.totpEnabled || !user.totpSecret) return false;
+  const secret = decryptTotpSecret(user.totpSecret);
+  const counter = findTotpCounter(secret, code, Date.now(), user.totpLastCounter ?? -1);
+  if (counter !== null) return consumeTotpCounter(user.id, counter);
+  const remaining = matchesRecoveryCode(code, user.recoveryCodeHashes);
+  if (!remaining) return false;
+  return consumeRecoveryCodeHash(user.id, hashRecoveryCode(code));
+}
 
 async function recommendForUser(data, excludedIds = [], count = 6) {
   if (!data.devices.length) throw httpError(400, 'Add at least one device first.');
@@ -84,7 +166,7 @@ function getApplicationUrl(req) {
       throw new Error('APP_URL is required in production.');
     }
   } catch {
-    throw httpError(500, 'Configure APP_URL before enabling Steam linking.');
+    throw httpError(500, 'Configure APP_URL before enabling email or Steam features.');
   }
   if (process.env.NODE_ENV === 'production' && url.protocol !== 'https:') {
     throw httpError(500, 'APP_URL must use HTTPS in production.');
@@ -138,10 +220,41 @@ router.get('/auth/me', wrap(async (req, res) => {
 }));
 
 router.post('/auth/register', registrationIpLimiter, wrap(async (req, res) => {
+  requireEmailConfiguration();
+  getApplicationUrl(req);
   const user = await registerAccount(req.body?.email, req.body?.password);
-  const token = await createLoginSession(user.id);
-  setSessionCookie(res, token);
-  res.status(201).json({ user });
+  await sendAccountEmail(req, user, EMAIL_VERIFICATION_PURPOSE);
+  res.status(201).json({
+    email: user.email,
+    message: 'Check your email for a verification link before signing in.',
+  });
+}));
+
+router.post('/auth/verification/resend', emailActionLimiter, wrap(async (req, res) => {
+  requireEmailConfiguration();
+  getApplicationUrl(req);
+  const email = normalizedEmailOrNull(req.body?.email);
+  if (email) {
+    const user = await findUserByEmail(email);
+    if (user && !user.emailVerified) {
+      await sendAccountEmail(req, user, EMAIL_VERIFICATION_PURPOSE);
+    }
+  }
+  res.status(202).json({
+    message: 'If that account needs verification, a link will be sent to its email address.',
+  });
+}));
+
+router.get('/auth/verify', wrap(async (req, res) => {
+  const appUrl = getApplicationUrl(req);
+  const userId = await consumeAuthTokenUser(req.query.token, EMAIL_VERIFICATION_PURPOSE);
+  const destination = new URL('/', appUrl);
+  destination.searchParams.set('emailVerified', userId ? '1' : 'expired');
+  if (userId) {
+    await verifyUserEmail(userId);
+    clearSessionCookie(res);
+  }
+  res.redirect(destination.toString());
 }));
 
 router.post('/auth/login', wrap(async (req, res) => {
@@ -178,9 +291,20 @@ router.post('/auth/login', wrap(async (req, res) => {
   try {
     const user = await loginAccount(req.body?.email, req.body?.password);
     await clearAuthFailures(accountKey);
+    if (user.totpEnabled) {
+      const challenge = await issueAuthToken(
+        user.id,
+        TWO_FACTOR_CHALLENGE_PURPOSE,
+        TWO_FACTOR_CHALLENGE_TTL_MS,
+      );
+      setTwoFactorChallengeCookie(res, challenge);
+      res.json({ requiresTwoFactor: true });
+      return;
+    }
     const token = await createLoginSession(user.id);
     setSessionCookie(res, token);
-    res.json({ user });
+    clearTwoFactorChallengeCookie(res);
+    res.json({ user: { id: user.id, email: user.email, emailVerified: true } });
   } catch (err) {
     if (err.status === 400 || err.status === 401) {
       const now = Date.now();
@@ -203,8 +327,128 @@ router.post('/auth/login', wrap(async (req, res) => {
   }
 }));
 
+router.post('/auth/2fa/verify', twoFactorLimiter, wrap(async (req, res) => {
+  const challenge = readTwoFactorChallengeCookie(req);
+  const userId = await findAuthTokenUser(challenge, TWO_FACTOR_CHALLENGE_PURPOSE);
+  const user = userId ? await getUserSecurity(userId) : null;
+  if (!user || !(await consumeSecondFactor(user, req.body?.code))) {
+    throw httpError(401, 'Authenticator code is invalid or expired.');
+  }
+  const consumedUserId = await consumeAuthTokenUser(challenge, TWO_FACTOR_CHALLENGE_PURPOSE);
+  if (!consumedUserId) throw httpError(401, 'Authenticator code is invalid or expired.');
+  const token = await createLoginSession(user.id);
+  clearTwoFactorChallengeCookie(res);
+  setSessionCookie(res, token);
+  res.json({ user: { id: user.id, email: user.email, emailVerified: true } });
+}));
+
+router.post('/auth/2fa/cancel', wrap(async (req, res) => {
+  const challenge = readTwoFactorChallengeCookie(req);
+  if (challenge) await consumeAuthTokenUser(challenge, TWO_FACTOR_CHALLENGE_PURPOSE);
+  clearTwoFactorChallengeCookie(res);
+  res.status(204).end();
+}));
+
 router.post('/auth/logout', wrap(async (req, res) => {
   await destroyRequestSession(req, res);
+  res.status(204).end();
+}));
+
+router.post('/auth/password-reset/request', emailActionLimiter, wrap(async (req, res) => {
+  requireEmailConfiguration();
+  getApplicationUrl(req);
+  const email = normalizedEmailOrNull(req.body?.email);
+  if (email) {
+    const user = await findUserByEmail(email);
+    if (user) await sendAccountEmail(req, user, PASSWORD_RESET_PURPOSE);
+  }
+  res.status(202).json({
+    message: 'If an account exists for that email, a password reset link will be sent.',
+  });
+}));
+
+router.get('/auth/password-reset', wrap(async (req, res) => {
+  const appUrl = getApplicationUrl(req);
+  const userId = await findAuthTokenUser(req.query.token, PASSWORD_RESET_PURPOSE);
+  const destination = new URL('/', appUrl);
+  destination.searchParams.set('reset', userId ? String(req.query.token || '') : 'invalid');
+  res.redirect(destination.toString());
+}));
+
+router.post('/auth/password-reset/complete', wrap(async (req, res) => {
+  const token = req.body?.token;
+  const password = req.body?.password;
+  if (typeof password !== 'string' || password.length < 12 || password.length > 128) {
+    throw httpError(400, 'Password must be between 12 and 128 characters.');
+  }
+  const userId = await findAuthTokenUser(token, PASSWORD_RESET_PURPOSE);
+  if (!userId) throw httpError(400, 'Password reset link is invalid or expired.');
+  const consumedUserId = await consumeAuthTokenUser(token, PASSWORD_RESET_PURPOSE);
+  if (!consumedUserId) throw httpError(400, 'Password reset link is invalid or expired.');
+  await changeUserPassword(userId, password);
+  clearSessionCookie(res);
+  clearTwoFactorChallengeCookie(res);
+  res.json({ message: 'Password updated. Sign in with your new password.' });
+}));
+
+router.get('/auth/security', requireAuth, wrap(async (req, res) => {
+  res.json({
+    emailVerified: Boolean(req.user.emailVerified),
+    twoFactorEnabled: Boolean(req.user.totpEnabled),
+  });
+}));
+
+router.post('/auth/2fa/setup', requireAuth, wrap(async (req, res) => {
+  const user = await getUserSecurity(req.user.id);
+  if (user.totpEnabled) throw httpError(409, 'Authenticator two-factor is already enabled.');
+  const secret = generateTotpSecret();
+  await savePendingTotpSecret(req.user.id, encryptTotpSecret(secret));
+  res.json({
+    secret,
+    provisioningUri: totpProvisioningUri(secret, req.user.email),
+  });
+}));
+
+router.post('/auth/2fa/enable', requireAuth, wrap(async (req, res) => {
+  const user = await getUserSecurity(req.user.id);
+  if (user.totpEnabled) throw httpError(409, 'Authenticator two-factor is already enabled.');
+  if (!user.pendingTotpSecret) throw httpError(409, 'Start authenticator setup first.');
+  const secret = decryptTotpSecret(user.pendingTotpSecret);
+  const counter = findTotpCounter(secret, req.body?.code);
+  if (counter === null) {
+    throw httpError(400, 'That authenticator code is not valid. Try again.');
+  }
+  const recovery = createRecoveryCodes();
+  await enableTotp(req.user.id, user.pendingTotpSecret, recovery.hashes, counter);
+  res.json({ recoveryCodes: recovery.codes });
+}));
+
+router.post('/auth/2fa/disable', requireAuth, wrap(async (req, res) => {
+  if (!(await verifyUserPassword(req.user.id, req.body?.password))) {
+    throw httpError(401, 'Password or authenticator code is incorrect.');
+  }
+  const user = await getUserSecurity(req.user.id);
+  if (!(await consumeSecondFactor(user, req.body?.code))) {
+    throw httpError(401, 'Password or authenticator code is incorrect.');
+  }
+  await disableTotp(req.user.id);
+  res.status(204).end();
+}));
+
+router.delete('/auth/account', requireAuth, wrap(async (req, res) => {
+  if (!(await verifyUserPassword(req.user.id, req.body?.password))) {
+    throw httpError(401, 'Password or authenticator code is incorrect.');
+  }
+  if (req.user.totpEnabled) {
+    const user = await getUserSecurity(req.user.id);
+    if (!(await consumeSecondFactor(user, req.body?.code))) {
+      throw httpError(401, 'Password or authenticator code is incorrect.');
+    }
+  }
+  await deleteUserAccount(req.user.id);
+  await clearAuthFailures(authFailureKey('account', req.user.email));
+  clearSessionCookie(res);
+  clearTwoFactorChallengeCookie(res);
   res.status(204).end();
 }));
 

@@ -8,16 +8,22 @@ import {
 } from 'node:crypto';
 import { promisify } from 'node:util';
 import {
+  consumeAuthToken,
   createSession,
+  createAuthToken,
   createUser,
   deleteSession,
+  findAuthToken,
   findSessionUser,
   findUserByEmail,
+  getUserSecurity,
+  updatePasswordHash,
 } from './store.js';
 import { httpError } from '../util.js';
 
 const scrypt = promisify(scryptCallback);
 const COOKIE_NAME = 'gamehub_session';
+const TWO_FACTOR_COOKIE_NAME = 'gamehub_2fa';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 function hashToken(token) {
@@ -61,9 +67,13 @@ function validatePassword(password) {
 }
 
 function readToken(req) {
+  return readCookieToken(req, COOKIE_NAME);
+}
+
+function readCookieToken(req, name) {
   for (const item of (req.get('cookie') || '').split(';')) {
     const separator = item.indexOf('=');
-    if (separator < 0 || item.slice(0, separator).trim() !== COOKIE_NAME) continue;
+    if (separator < 0 || item.slice(0, separator).trim() !== name) continue;
     const token = item.slice(separator + 1).trim();
     return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
   }
@@ -84,6 +94,26 @@ export function clearSessionCookie(res) {
     'Set-Cookie',
     `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`,
   );
+}
+
+export function setTwoFactorChallengeCookie(res, token) {
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  res.append(
+    'Set-Cookie',
+    `${TWO_FACTOR_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/api/auth/2fa; Max-Age=600${secure}`,
+  );
+}
+
+export function clearTwoFactorChallengeCookie(res) {
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  res.append(
+    'Set-Cookie',
+    `${TWO_FACTOR_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/api/auth/2fa; Max-Age=0${secure}`,
+  );
+}
+
+export function readTwoFactorChallengeCookie(req) {
+  return readCookieToken(req, TWO_FACTOR_COOKIE_NAME);
 }
 
 export async function registerAccount(emailValue, password) {
@@ -109,10 +139,45 @@ export async function loginAccount(emailValue, password) {
   }
   const user = await findUserByEmail(email);
   const valid = user
-    ? await passwordMatches(password, user.passwordHash)
+    ? await passwordMatches(password, user.passwordHash ?? user.password_hash)
     : await passwordMatches(password, await passwordHash('invalid-account-password'));
   if (!user || !valid) throw httpError(401, 'Email or password is incorrect.');
-  return { id: user.id, email: user.email };
+  if (!user.emailVerified) {
+    throw httpError(403, 'Verify your email address before signing in.');
+  }
+  return {
+    id: user.id,
+    email: user.email,
+    emailVerified: user.emailVerified,
+    totpEnabled: user.totpEnabled,
+  };
+}
+
+export async function issueAuthToken(userId, purpose, ttlMs) {
+  const token = randomBytes(32).toString('base64url');
+  await createAuthToken(hashToken(token), userId, purpose, Date.now() + ttlMs);
+  return token;
+}
+
+export async function findAuthTokenUser(token, purpose) {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(String(token || ''))) return null;
+  return findAuthToken(hashToken(token), purpose, Date.now());
+}
+
+export async function consumeAuthTokenUser(token, purpose) {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(String(token || ''))) return null;
+  return consumeAuthToken(hashToken(token), purpose, Date.now());
+}
+
+export async function verifyUserPassword(userId, password) {
+  const user = await getUserSecurity(userId);
+  if (!user || typeof password !== 'string' || password.length > 128) return false;
+  return passwordMatches(password, user.passwordHash);
+}
+
+export async function changeUserPassword(userId, password) {
+  validatePassword(password);
+  await updatePasswordHash(userId, await passwordHash(password));
 }
 
 export async function createLoginSession(userId) {
@@ -142,6 +207,13 @@ export function requireAuth(req, res, next) {
     if (!user) {
       clearSessionCookie(res);
       res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+      return;
+    }
+    if (!user.emailVerified) {
+      res.status(403).json({
+        code: 'EMAIL_NOT_VERIFIED',
+        error: 'Verify your email address before using Gamehub.',
+      });
       return;
     }
     req.user = user;

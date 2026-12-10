@@ -22,7 +22,12 @@ async function api(path, options = {}) {
   if (res.status === 204) return null;
   const data = await res.json();
   if (res.status === 401 && !path.startsWith('/auth/')) showSignIn();
-  if (!res.ok) throw new Error(data.error || 'Request failed');
+  if (!res.ok) {
+    const error = new Error(data.error || 'Request failed');
+    error.status = res.status;
+    error.code = data.code;
+    throw error;
+  }
   return data;
 }
 
@@ -31,6 +36,7 @@ const state = {
   library: [],
   wishlist: [],
   steamAccount: null,
+  passwordResetToken: null,
   gameType: 'all',
   user: null,
 };
@@ -45,6 +51,10 @@ const formatPlaytime = (minutes) => {
 
 let authMode = 'login';
 function setAuthMode(mode) {
+  hideAuthPanels();
+  $('auth-form').hidden = false;
+  $('auth-tabs').hidden = false;
+  $('auth-help-actions').hidden = false;
   authMode = mode;
   const registering = mode === 'register';
   $('auth-title').textContent = registering ? 'Create your account' : 'Sign in';
@@ -60,13 +70,42 @@ function setAuthMode(mode) {
   $('auth-register').setAttribute('aria-pressed', String(registering));
 }
 
+function hideAuthPanels() {
+  document.querySelectorAll('.auth-panel').forEach((panel) => { panel.hidden = true; });
+}
+
+function showAuthPanel(id) {
+  $('auth-form').hidden = true;
+  $('auth-tabs').hidden = true;
+  $('auth-help-actions').hidden = true;
+  hideAuthPanels();
+  $(id).hidden = false;
+}
+
 function showSignIn() {
   state.user = null;
   $('app-shell').hidden = true;
   $('account-actions').hidden = true;
   $('auth-shell').hidden = false;
+  $('recovery-codes-panel').hidden = true;
+  $('recovery-codes').textContent = '';
+  $('two-factor-setup-panel').hidden = true;
+  $('two-factor-secret').textContent = '';
+  $('two-factor-uri').textContent = '';
+  $('two-factor-enable-code').value = '';
+  $('two-factor-disable-password').value = '';
+  $('two-factor-disable-code').value = '';
+  $('delete-account-password').value = '';
+  $('delete-account-code').value = '';
   setAuthMode('login');
   $('auth-email').focus();
+}
+
+function showVerification(email, description = 'Check your inbox for a verification link.') {
+  showAuthPanel('verification-panel');
+  $('verification-email').value = email || $('auth-email').value;
+  $('verification-description').textContent = description;
+  $('verification-status').textContent = '';
 }
 
 async function enterApp(user) {
@@ -76,6 +115,7 @@ async function enterApp(user) {
   $('account-actions').hidden = false;
   $('account-email').textContent = user.email;
   $('account-status').textContent = '';
+  $('app-status').textContent = '';
   try {
     await Promise.all([
       renderDevices(),
@@ -83,6 +123,7 @@ async function enterApp(user) {
       loadLibrary(),
       loadWishlist(),
       loadSteamAccount(),
+      loadSecurityStatus(),
     ]);
   } catch (err) {
     $('app-status').textContent = err.message;
@@ -98,16 +139,116 @@ $('auth-form').addEventListener('submit', async (event) => {
   $('auth-status').textContent = authMode === 'register' ? 'Creating account…' : 'Signing in…';
   try {
     const endpoint = authMode === 'register' ? '/auth/register' : '/auth/login';
-    const { user } = await api(endpoint, {
+    const result = await api(endpoint, {
       method: 'POST',
       body: { email: $('auth-email').value, password: $('auth-password').value },
     });
-    await enterApp(user);
+    if (authMode === 'register') {
+      showVerification(result.email, result.message);
+    } else if (result.requiresTwoFactor) {
+      showAuthPanel('two-factor-login-panel');
+      $('two-factor-login-code').focus();
+    } else {
+      await enterApp(result.user);
+    }
   } catch (err) {
-    $('auth-status').textContent = err.message;
+    if (authMode === 'login' && err.status === 403) {
+      showVerification($('auth-email').value, err.message);
+    } else {
+      $('auth-status').textContent = err.message;
+    }
   } finally {
     submit.disabled = false;
   }
+});
+
+$('forgot-password-btn').addEventListener('click', () => {
+  $('reset-request-email').value = $('auth-email').value;
+  $('password-reset-request-status').textContent = '';
+  showAuthPanel('password-reset-request-panel');
+});
+$('resend-verification-btn').addEventListener('click', () => {
+  showVerification($('auth-email').value);
+});
+$('verification-back-btn').addEventListener('click', () => showSignIn());
+$('reset-request-back-btn').addEventListener('click', () => showSignIn());
+$('reset-password-back-btn').addEventListener('click', () => {
+  state.passwordResetToken = null;
+  showSignIn();
+});
+
+$('resend-verification-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  $('verification-status').textContent = 'Sending…';
+  try {
+    const result = await api('/auth/verification/resend', {
+      method: 'POST',
+      body: { email: $('verification-email').value },
+    });
+    $('verification-status').textContent = result.message;
+  } catch (err) {
+    $('verification-status').textContent = err.message;
+  }
+});
+
+$('password-reset-request-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  $('password-reset-request-status').textContent = 'Sending…';
+  try {
+    const result = await api('/auth/password-reset/request', {
+      method: 'POST',
+      body: { email: $('reset-request-email').value },
+    });
+    $('password-reset-request-status').textContent = result.message;
+  } catch (err) {
+    $('password-reset-request-status').textContent = err.message;
+  }
+});
+
+$('password-reset-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  $('password-reset-status').textContent = 'Updating password…';
+  try {
+    const result = await api('/auth/password-reset/complete', {
+      method: 'POST',
+      body: {
+        token: state.passwordResetToken,
+        password: $('reset-password').value,
+      },
+    });
+    state.passwordResetToken = null;
+    $('reset-password').value = '';
+    showSignIn();
+    $('auth-status').textContent = result.message;
+  } catch (err) {
+    $('password-reset-status').textContent = err.message;
+  }
+});
+
+$('two-factor-login-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  $('two-factor-login-status').textContent = 'Verifying…';
+  try {
+    const result = await api('/auth/2fa/verify', {
+      method: 'POST',
+      body: { code: $('two-factor-login-code').value },
+    });
+    await enterApp(result.user);
+  } catch (err) {
+    $('two-factor-login-status').textContent = err.message;
+  }
+});
+$('two-factor-cancel-btn').addEventListener('click', async () => {
+  try {
+    await api('/auth/2fa/cancel', { method: 'POST' });
+  } catch (err) {
+    showSignIn();
+    $('auth-status').textContent = err.message;
+    return;
+  } finally {
+    $('two-factor-login-code').value = '';
+  }
+  showSignIn();
 });
 
 $('logout-btn').addEventListener('click', async () => {
@@ -121,6 +262,99 @@ $('logout-btn').addEventListener('click', async () => {
     $('account-status').textContent = err.message;
   } finally {
     button.disabled = false;
+  }
+});
+
+async function loadSecurityStatus() {
+  const security = await api('/auth/security');
+  $('security-status').textContent = security.twoFactorEnabled
+    ? 'Email verified · authenticator two-factor is enabled.'
+    : 'Email verified · authenticator two-factor is not enabled.';
+  $('two-factor-setup-btn').hidden = security.twoFactorEnabled;
+  $('two-factor-disable-form').hidden = !security.twoFactorEnabled;
+}
+
+$('two-factor-setup-btn').addEventListener('click', async () => {
+  const button = $('two-factor-setup-btn');
+  button.disabled = true;
+  $('security-status').textContent = 'Preparing authenticator setup…';
+  try {
+    const setup = await api('/auth/2fa/setup', { method: 'POST' });
+    $('two-factor-secret').textContent = setup.secret;
+    $('two-factor-uri').textContent = setup.provisioningUri;
+    $('two-factor-setup-panel').hidden = false;
+    $('two-factor-enable-code').focus();
+    $('security-status').textContent = 'Enter this key in your authenticator app to continue.';
+  } catch (err) {
+    $('security-status').textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$('two-factor-enable-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  $('two-factor-enable-status').textContent = 'Verifying…';
+  try {
+    const result = await api('/auth/2fa/enable', {
+      method: 'POST',
+      body: { code: $('two-factor-enable-code').value },
+    });
+    $('recovery-codes').textContent = result.recoveryCodes.join('\n');
+    $('recovery-codes-panel').hidden = false;
+    $('two-factor-setup-panel').hidden = true;
+    $('two-factor-secret').textContent = '';
+    $('two-factor-uri').textContent = '';
+    $('two-factor-enable-code').value = '';
+    $('two-factor-enable-status').textContent = '';
+    await loadSecurityStatus();
+  } catch (err) {
+    $('two-factor-enable-status').textContent = err.message;
+  }
+});
+$('recovery-codes-done-btn').addEventListener('click', () => {
+  $('recovery-codes-panel').hidden = true;
+  $('recovery-codes').textContent = '';
+});
+
+$('two-factor-disable-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  $('two-factor-disable-status').textContent = 'Disabling…';
+  try {
+    await api('/auth/2fa/disable', {
+      method: 'POST',
+      body: {
+        password: $('two-factor-disable-password').value,
+        code: $('two-factor-disable-code').value,
+      },
+    });
+    $('two-factor-disable-password').value = '';
+    $('two-factor-disable-code').value = '';
+    $('two-factor-disable-status').textContent = '';
+    await loadSecurityStatus();
+  } catch (err) {
+    $('two-factor-disable-status').textContent = err.message;
+  }
+});
+
+$('delete-account-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!window.confirm('Permanently delete your account and all associated data? This cannot be undone.')) return;
+  $('delete-account-status').textContent = 'Deleting account…';
+  try {
+    await api('/auth/account', {
+      method: 'DELETE',
+      body: {
+        password: $('delete-account-password').value,
+        code: $('delete-account-code').value,
+      },
+    });
+    $('delete-account-password').value = '';
+    $('delete-account-code').value = '';
+    showSignIn();
+    $('auth-status').textContent = 'Your account and associated data have been deleted.';
+  } catch (err) {
+    $('delete-account-status').textContent = err.message;
   }
 });
 
@@ -493,22 +727,44 @@ async function openGame(id) {
 $('close-dialog').addEventListener('click', () => $('game-dialog').close());
 
 // Boot --------------------------------------------------------------------
-const steamResult = new URLSearchParams(location.search).get('steam');
-if (steamResult) history.replaceState(null, '', location.pathname + location.hash);
+const startupParams = new URLSearchParams(location.search);
+const steamResult = startupParams.get('steam');
+const passwordResetToken = startupParams.get('reset');
+const emailVerified = startupParams.get('emailVerified');
+if (steamResult || passwordResetToken || emailVerified) {
+  history.replaceState(null, '', location.pathname + location.hash);
+}
 
 try {
-  const { user } = await api('/auth/me');
-  if (user) {
-    await enterApp(user);
-    if (steamResult === 'linked') await syncSteamLibrary();
-    else if (steamResult === 'cancelled') $('steam-status').textContent = 'Steam linking was cancelled.';
-    else if (steamResult === 'expired') $('steam-status').textContent = 'Steam link expired. Please try again.';
-    else if (steamResult === 'already-linked') {
-      $('steam-status').textContent = 'That Steam account is already linked to another Gamehub account.';
+  if (passwordResetToken) {
+    showAuthPanel('password-reset-panel');
+    if (passwordResetToken === 'invalid') {
+      $('password-reset-status').textContent = 'This reset link is invalid or expired. Request a new one.';
+    } else {
+      state.passwordResetToken = passwordResetToken;
+      $('reset-password').focus();
     }
   } else {
-    showSignIn();
-    if (steamResult) $('auth-status').textContent = 'Steam linking finished, but your Gamehub session expired. Sign in and link again.';
+    const { user } = await api('/auth/me');
+    if (user && !user.emailVerified) {
+      showVerification(user.email, 'Verify your email address to continue using Gamehub.');
+    } else if (user) {
+      await enterApp(user);
+      if (emailVerified === '1') $('account-status').textContent = 'Email verified.';
+      if (steamResult === 'linked') await syncSteamLibrary();
+      else if (steamResult === 'cancelled') $('steam-status').textContent = 'Steam linking was cancelled.';
+      else if (steamResult === 'expired') $('steam-status').textContent = 'Steam link expired. Please try again.';
+      else if (steamResult === 'already-linked') {
+        $('steam-status').textContent = 'That Steam account is already linked to another Gamehub account.';
+      }
+    } else {
+      showSignIn();
+      if (steamResult) $('auth-status').textContent = 'Steam linking finished, but your Gamehub session expired. Sign in and link again.';
+      else if (emailVerified === '1') $('auth-status').textContent = 'Email verified. You can now sign in.';
+      else if (emailVerified === 'expired') {
+        showVerification('', 'That verification link is invalid or expired. Request a new one.');
+      }
+    }
   }
 } catch (err) {
   showSignIn();

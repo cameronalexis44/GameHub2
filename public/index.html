@@ -37,7 +37,7 @@
       <p class="eyebrow">Your own game shelf</p>
       <h2 id="auth-title">Sign in</h2>
       <p id="auth-description" class="muted">Sign in to pick up where you left off.</p>
-      <div class="auth-tabs" role="group" aria-label="Account options">
+      <div id="auth-tabs" class="auth-tabs" role="group" aria-label="Account options">
         <button id="auth-login" class="auth-tab" type="button" aria-pressed="true">Sign in</button>
         <button id="auth-register" class="auth-tab" type="button" aria-pressed="false">Create account</button>
       </div>
@@ -50,6 +50,52 @@
         <button id="auth-submit" type="submit">Sign in</button>
         <p id="auth-status" class="muted" role="status" aria-live="polite"></p>
       </form>
+      <div id="auth-help-actions" class="auth-help-actions">
+        <button id="forgot-password-btn" class="ghost" type="button">Forgot password?</button>
+        <button id="resend-verification-btn" class="ghost" type="button">Resend verification email</button>
+      </div>
+      <section id="verification-panel" class="auth-panel" hidden>
+        <h3>Verify your email</h3>
+        <p id="verification-description" class="muted">Check your inbox for a verification link.</p>
+        <form id="resend-verification-form">
+          <label for="verification-email">Email address</label>
+          <input id="verification-email" type="email" autocomplete="email" required>
+          <button type="submit">Send verification link</button>
+          <p id="verification-status" class="muted" role="status" aria-live="polite"></p>
+        </form>
+        <button id="verification-back-btn" class="ghost" type="button">Back to sign in</button>
+      </section>
+      <section id="password-reset-request-panel" class="auth-panel" hidden>
+        <h3>Reset your password</h3>
+        <form id="password-reset-request-form">
+          <label for="reset-request-email">Email address</label>
+          <input id="reset-request-email" type="email" autocomplete="email" required>
+          <button type="submit">Send reset link</button>
+          <p id="password-reset-request-status" class="muted" role="status" aria-live="polite"></p>
+        </form>
+        <button id="reset-request-back-btn" class="ghost" type="button">Back to sign in</button>
+      </section>
+      <section id="password-reset-panel" class="auth-panel" hidden>
+        <h3>Choose a new password</h3>
+        <form id="password-reset-form">
+          <label for="reset-password">New password</label>
+          <input id="reset-password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>
+          <button type="submit">Update password</button>
+          <p id="password-reset-status" class="muted" role="status" aria-live="polite"></p>
+        </form>
+        <button id="reset-password-back-btn" class="ghost" type="button">Back to sign in</button>
+      </section>
+      <section id="two-factor-login-panel" class="auth-panel" hidden>
+        <h3>Two-factor verification</h3>
+        <p class="muted">Enter a code from your authenticator app or one of your recovery codes.</p>
+        <form id="two-factor-login-form">
+          <label for="two-factor-login-code">Authenticator or recovery code</label>
+          <input id="two-factor-login-code" autocomplete="one-time-code" required>
+          <button type="submit">Verify and sign in</button>
+          <p id="two-factor-login-status" class="muted" role="status" aria-live="polite"></p>
+        </form>
+        <button id="two-factor-cancel-btn" class="ghost" type="button">Cancel</button>
+      </section>
     </section>
 
     <div id="app-shell" class="layout" hidden>
@@ -76,6 +122,49 @@
       </aside>
 
       <div class="content">
+        <section>
+          <details id="account-security-details">
+            <summary>Account security</summary>
+            <p id="security-status" class="muted" role="status" aria-live="polite"></p>
+            <div class="security-controls">
+              <button id="two-factor-setup-btn" class="ghost" type="button">Set up authenticator app</button>
+              <div id="two-factor-setup-panel" hidden>
+                <p class="muted">Add this key manually or use the provisioning URI, then enter a six-digit code.</p>
+                <code id="two-factor-secret"></code>
+                <code id="two-factor-uri"></code>
+                <form id="two-factor-enable-form">
+                  <label for="two-factor-enable-code">Authenticator code</label>
+                  <input id="two-factor-enable-code" inputmode="numeric" autocomplete="one-time-code" required>
+                  <button type="submit">Enable two-factor</button>
+                  <p id="two-factor-enable-status" class="muted" role="status" aria-live="polite"></p>
+                </form>
+              </div>
+              <div id="recovery-codes-panel" hidden>
+                <p>Save these recovery codes somewhere safe. Each code works once.</p>
+                <pre id="recovery-codes"></pre>
+                <button id="recovery-codes-done-btn" class="ghost" type="button">I saved these codes</button>
+              </div>
+              <form id="two-factor-disable-form" hidden>
+                <label for="two-factor-disable-password">Current password</label>
+                <input id="two-factor-disable-password" type="password" autocomplete="current-password" required>
+                <label for="two-factor-disable-code">Authenticator or recovery code</label>
+                <input id="two-factor-disable-code" autocomplete="one-time-code" required>
+                <button type="submit">Disable two-factor</button>
+                <p id="two-factor-disable-status" class="muted" role="status" aria-live="polite"></p>
+              </form>
+              <form id="delete-account-form">
+                <h3>Delete account</h3>
+                <p class="muted">Permanently erase your account, library, devices, and linked accounts.</p>
+                <label for="delete-account-password">Current password</label>
+                <input id="delete-account-password" type="password" autocomplete="current-password" required>
+                <label for="delete-account-code">Authenticator or recovery code (if enabled)</label>
+                <input id="delete-account-code" autocomplete="one-time-code">
+                <button class="danger" type="submit">Permanently delete account</button>
+                <p id="delete-account-status" class="muted" role="status" aria-live="polite"></p>
+              </form>
+            </div>
+          </details>
+        </section>
         <p id="app-status" class="muted" role="status" aria-live="polite"></p>
         <section>
           <p class="eyebrow">The games you know</p>

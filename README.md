@@ -25,7 +25,7 @@ cp .env.example .env     # then add your API key or configure Ollama
 npm start
 ```
 
-Open http://localhost:3000 and create an account. Local development stores accounts and libraries in `data/db.json`.
+Open http://localhost:3000 and create an account. Local development stores accounts and libraries in `data/db.json`. Account creation and password recovery require a configured Resend sender.
 
 For free, local AI recommendations, install [Ollama](https://ollama.com/), download a model with `ollama pull llama3.2`, and set `OLLAMA_MODEL=llama3.2` in `.env`. Keep Ollama running while using Gamehub. A local Ollama setup does not need an API key. If both providers are configured, Gamehub uses Anthropic.
 
@@ -33,7 +33,10 @@ For free, local AI recommendations, install [Ollama](https://ollama.com/), downl
 | --- | --- | --- |
 | `RAWG_API_KEY` | yes | Game catalog, descriptions, popularity, store links. Free at https://rawg.io/apidocs |
 | `STEAM_API_KEY` | no | Enables Steam account linking and library imports. Create a key at https://steamcommunity.com/dev/apikey |
-| `APP_URL` | no | Canonical app URL used for Steam OpenID callbacks, e.g. `https://your-app.vercel.app` |
+| `APP_URL` | production email/Steam | Canonical app URL, e.g. `https://your-app.vercel.app` |
+| `RESEND_API_KEY` | account email | Resend API key for verification and password-reset emails. Create one at https://resend.com/api-keys |
+| `EMAIL_FROM` | account email | Sender address verified with Resend, e.g. `Gamehub <accounts@example.com>` |
+| `AUTH_ENCRYPTION_KEY` | authenticator 2FA | Encrypts authenticator secrets; generate a stable 32-byte key with `openssl rand -hex 32` |
 | `ANTHROPIC_API_KEY` | no | Enables AI recommendations; takes priority over Ollama |
 | `ANTHROPIC_MODEL` | no | Defaults to `claude-sonnet-5-5` |
 | `OLLAMA_MODEL` | no | Local model name, e.g. `llama3.2`; enables Ollama when no Anthropic key is set |
@@ -46,13 +49,15 @@ Deploy this as a Node.js web service with a managed PostgreSQL database; static-
 
 To enable Steam imports, also set `STEAM_API_KEY` and `APP_URL` in the hosting provider's secret environment settings. `APP_URL` must be the canonical HTTPS deployment origin (without a path). Users link through Steam OpenID; Gamehub never asks for their Steam password. Steam's **Game details** privacy setting must be Public. Gamehub imports the library and playtime on linking, and users can sync again later. Imported games start unrated, can be rated or removed, and removed Steam games stay excluded from future syncs. Unlinking Steam does not delete already imported games. Steam's API may omit unplayed free-to-play games.
 
+Account emails use Resend. Verify your sender domain with Resend, then set `RESEND_API_KEY` and `EMAIL_FROM`; set `APP_URL` to the canonical HTTPS URL so links return to the correct deployment. Configure these before deploying the account changes: **all existing accounts will need to verify their email again before signing in**. Verification links expire after 24 hours; password-reset links expire after one hour. Set `AUTH_ENCRYPTION_KEY` before users enable authenticator 2FA, and keep it backed up and unchanged so stored authenticator secrets remain usable.
+
 When `DATABASE_URL` is set, each account's devices and library are stored separately in PostgreSQL. Without it, local development uses the single-instance JSON file. A production deployment must use PostgreSQL; the server will refuse to start in production without `DATABASE_URL`.
 
 Login failures are throttled per email and per source IP. A successful login clears that email's failure count; a separate, higher IP cap still applies across a shared network.
 
 Ollama running in a developer's Codespace is not available to a deployed service. For hosted AI recommendations, configure an Anthropic API key or connect `OLLAMA_BASE_URL` to a separately hosted Ollama service. Without either provider, recommendations use the built-in ranking.
 
-Accounts currently do not have email verification or password recovery. Add an email delivery provider and recovery flow before relying on accounts for valuable data.
+Users verify their email before signing in, can request password-reset links, and may optionally enable authenticator-app 2FA. Recovery codes are shown once and each works once. Password resets invalidate active sessions. Account deletion requires the current password (and a 2FA code when enabled) and permanently removes the account, library, devices, and linked-account data.
 
 ## How it works
 
@@ -66,16 +71,29 @@ src/services/
   recommend.js     AI ranking + offline fallback
   store.js         PostgreSQL persistence, local JSON fallback
   auth.js          Password hashing and account sessions
+  email.js         Resend verification and reset emails
+  mfa.js           TOTP, recovery codes, and encrypted authenticator secrets
 ```
 
 ### API
 
 | Method | Path | Description |
 | --- | --- | --- |
-| POST | `/api/auth/register` | Create an account and sign in |
+| POST | `/api/auth/register` | Create an account and send a verification link |
 | POST | `/api/auth/login` | Sign in |
 | POST | `/api/auth/logout` | Sign out |
 | GET | `/api/auth/me` | Get the current account |
+| GET | `/api/auth/verify?token=` | Verify an email address |
+| POST | `/api/auth/verification/resend` | Resend an email verification link |
+| POST | `/api/auth/password-reset/request` | Request a password-reset link |
+| GET | `/api/auth/password-reset?token=` | Open a reset link |
+| POST | `/api/auth/password-reset/complete` | Set a new password from a reset link |
+| GET | `/api/auth/security` | Get account security settings |
+| POST | `/api/auth/2fa/setup` | Start authenticator-app setup |
+| POST | `/api/auth/2fa/enable` | Verify setup and enable 2FA |
+| POST | `/api/auth/2fa/verify` | Complete a 2FA login challenge |
+| POST | `/api/auth/2fa/disable` | Disable 2FA with password and code |
+| DELETE | `/api/auth/account` | Permanently delete the account and its data |
 | GET / PUT | `/api/devices` | Read or set your platforms |
 | GET | `/api/games/search?q=&type=` | Search or browse by game type |
 | GET | `/api/games/:id` | Details, buy links, PC price comparison |
@@ -92,7 +110,7 @@ src/services/
 | POST | `/api/recommendations/:id/reject` | Skip a suggestion and get a replacement |
 | DELETE | `/api/recommendations/rejected` | Allow previously skipped games to be suggested again |
 
-Library, Want to Play, device, search, game details, and recommendation routes require a signed-in account.
+Library, Want to Play, device, search, game details, recommendation, and account-security routes require a signed-in, email-verified account.
 
 ## Notes and limits
 
