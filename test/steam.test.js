@@ -125,6 +125,10 @@ test('Steam linking imports, rates, removes, and keeps removed games excluded on
     let library = await (await request('/library', { headers: { Cookie: cookie } })).json();
     assert.equal(library.find((game) => game.steamAppId === '440').playtimeMinutes, 0);
     assert.equal(library.find((game) => game.steamAppId === '440').rating, null);
+    assert.equal(
+      library.find((game) => game.steamAppId === '440').image,
+      'https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/440/header.jpg',
+    );
 
     const rate = await request('/library', {
       method: 'POST',

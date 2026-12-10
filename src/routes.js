@@ -550,10 +550,7 @@ router.post('/steam/sync', catalogLimiter, requireAuth, wrap(async (req, res) =>
         && !item.steamAppId
         && normalizeTitle(item.name) === normalizeTitle(name));
     const existing = matchedIndex >= 0 ? data.library[matchedIndex] : null;
-    const iconHash = String(game.img_icon_url || '');
-    const image = /^[a-f\d]{1,128}$/i.test(iconHash)
-      ? `https://media.steampowered.com/steamcommunity/public/images/apps/${appId}/${iconHash}.jpg`
-      : null;
+    const image = `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`;
     const entry = {
       ...(existing || {}),
       id: existing?.id || `steam-${appId}`,
